@@ -1,0 +1,559 @@
+"""Generate Balada Romantica x Bolero-Filin vocal tracks via local ACE-Step 1.5."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+
+DEFAULT_ACESTEP_DIR = os.environ.get("ACESTEP_DIR", r"D:\ACE Step")
+DEFAULT_NEGATIVE_PROMPT = (
+    "reggaeton, trap, EDM, fast salsa, heavy rock drums, distorted guitar, "
+    "auto-tune, harsh synth, hip-hop, rap"
+)
+
+VOCAL_ARCHETYPES = {
+    "solis": (
+        "expressive warm male baritone vocal, velvety legato, "
+        "classic Javier Solis phrasing, tender vibrato"
+    ),
+    "jose": (
+        "expressive dramatic male tenor-baritone vocal, intimate pianissimo verses "
+        "building to soaring emotional forte chorus, Jose Jose phrasing, passionate vibrato"
+    ),
+    "luismiguel": (
+        "polished dynamic male tenor vocal, romantic Latin ballad phrasing, "
+        "Luis Miguel style, rich progressive vibrato"
+    ),
+    "bohemio": (
+        "raspy intimate late-night male vocal, smoky bolero bohemio phrasing, "
+        "raw emotional guitar-and-voice intimacy"
+    ),
+    "female_warm": (
+        "warm deep female contralto vocal, soulful velvety Bolero-Filin phrasing, "
+        "Omara Portuondo and Rocio Durcal warmth, rich low register"
+    ),
+    "female_dramatic": (
+        "expressive soaring female mezzo-soprano vocal, dramatic Spanish ballad dynamics "
+        "from tender whisper to passionate forte chorus, Rocio Jurado intensity"
+    ),
+    "female_intimate": (
+        "intimate airy contemporary female vocal, delicate breathy phrasing, "
+        "organic emotional delivery, Natalia Lafourcade and Mon Laferte style"
+    ),
+    "modern": (
+        "intimate airy contemporary female vocal, delicate breathy phrasing, "
+        "organic emotional delivery, Natalia Lafourcade and Mon Laferte style"
+    ),
+    "duet_mf": (
+        "romantic male and female vocal duet, alternating tender solo verses and lush "
+        "harmonized chorus in parallel thirds and sixths, classic Latin ballad duet"
+    ),
+    "trio_male": (
+        "classic Trio Bolero male vocal harmony, lead tenor with two warm backing voices "
+        "in parallel thirds and sixths, Los Panchos romantic phrasing"
+    ),
+}
+
+DISTINCT_VOCAL_PRESETS = [k for k in VOCAL_ARCHETYPES if k != "modern"]
+
+
+def _print_vocal_presets() -> None:
+    print("Available vocal presets (--vocal-style / --rotate-vocals):")
+    for key, desc in VOCAL_ARCHETYPES.items():
+        alias_note = " (alias -> female_intimate)" if key == "modern" else ""
+        print(f"  - {key}{alias_note}: {desc}")
+
+
+def _extract_acestep_dir(argv: list[str]) -> str:
+    for idx, arg in enumerate(argv):
+        if arg == "--acestep-dir" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if arg.startswith("--acestep-dir="):
+            return arg.split("=", 1)[1]
+    return DEFAULT_ACESTEP_DIR
+
+
+def _ensure_acestep_runtime(acestep_dir: str) -> None:
+    """Re-exec under D:\\ACE Step\\python_embeded\\python.exe if torch+CUDA/acestep is missing."""
+    if os.path.isdir(acestep_dir) and acestep_dir not in sys.path:
+        sys.path.insert(0, acestep_dir)
+
+    needs_reexec = False
+    try:
+        import torch  # noqa: F401
+        import acestep  # noqa: F401
+
+        if not torch.cuda.is_available():
+            needs_reexec = True
+    except ImportError:
+        needs_reexec = True
+
+    if not needs_reexec:
+        return
+
+    embedded_py = os.path.join(acestep_dir, "python_embeded", "python.exe")
+    if not os.path.exists(embedded_py):
+        print(
+            f"Error: ACE-Step embedded Python not found at '{embedded_py}' "
+            "and current Python lacks torch+CUDA/acestep.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if os.path.normcase(os.path.abspath(sys.executable)) == os.path.normcase(
+        os.path.abspath(embedded_py)
+    ):
+        print("Error: Embedded Python still cannot import torch+CUDA/acestep.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Bootstrapping to ACE-Step runtime: {embedded_py}")
+    proc = subprocess.run([embedded_py, os.path.abspath(__file__), *sys.argv[1:]])
+    sys.exit(proc.returncode)
+
+
+def build_style_caption(
+    bpm: int,
+    key: str,
+    mode: str,
+    intensity: str,
+    timbre: str,
+    vocal_style: str,
+    custom_caption: str | None = None,
+) -> str:
+    """Build a Balada Romantica x Bolero-Filin Style Prompt from profile & archetype."""
+    if custom_caption and custom_caption.strip():
+        return custom_caption.strip()
+
+    vocal_desc = VOCAL_ARCHETYPES[vocal_style]
+    intensity_desc = (
+        "dramatic orchestral swell in chorus, emotional crescendo"
+        if intensity == "dramatic"
+        else "intimate acoustic warmth, tender dynamic arc"
+    )
+    timbre_desc = {
+        "warm": "warm vintage analog mix, nylon resonance",
+        "balanced": "rich balanced studio acoustics",
+        "bright": "crisp acoustic clarity, shimmering strings",
+    }.get(timbre, "rich balanced studio acoustics")
+
+    return (
+        f"Romantic Latin Ballad, Classic Bolero-Filin, {bpm} BPM, 4/4, {key} {mode}, "
+        "nylon acoustic guitar arpeggio, requinto guitar fills, warm grand piano, "
+        "upright bass, soft bongo martillo, subtle maracas, lush orchestral strings, "
+        f"{vocal_desc}, {intensity_desc}, {timbre_desc}"
+    )
+
+
+def _load_profile(profile_path: str | None) -> dict:
+    if not profile_path:
+        return {}
+    with open(profile_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _load_lyrics(lyrics_file: str | None, lyrics_inline: str | None) -> str:
+    if lyrics_file:
+        with open(lyrics_file, "r", encoding="utf-8") as f:
+            text = f.read().strip()
+        if not text:
+            raise ValueError(f"Lyrics file is empty: {lyrics_file}")
+        return text
+    if lyrics_inline and lyrics_inline.strip():
+        return lyrics_inline.strip()
+    raise ValueError("Either lyrics_file or lyrics must be provided.")
+
+
+def _parse_rotate_vocals(rotate_spec: str | None, default_style: str) -> list[str]:
+    if not rotate_spec:
+        return [default_style]
+    if rotate_spec.strip().lower() == "all":
+        return list(DISTINCT_VOCAL_PRESETS)
+    styles = [s.strip() for s in rotate_spec.split(",") if s.strip()]
+    invalid = [s for s in styles if s not in VOCAL_ARCHETYPES]
+    if invalid:
+        raise ValueError(
+            f"Unknown vocal preset(s) in --rotate-vocals: {invalid}. "
+            f"Valid options: {list(VOCAL_ARCHETYPES.keys())}"
+        )
+    return styles or [default_style]
+
+
+def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
+    """Validate inputs and construct the list of track generation jobs before loading models."""
+    default_bpm = args.bpm if args.bpm is not None else int(round(float(consensus.get("bpm", 78))))
+    default_key = args.key if args.key else consensus.get("key", "D")
+    default_mode = args.mode if args.mode else consensus.get("mode", "Minor")
+    default_intensity = consensus.get("arrangement_intensity", "intimate")
+    default_timbre = consensus.get("timbre_character", "balanced")
+
+    jobs: list[dict] = []
+
+    if args.batch_manifest:
+        with open(args.batch_manifest, "r", encoding="utf-8") as f:
+            raw_manifest = json.load(f)
+        entries = raw_manifest.get("tracks", []) if isinstance(raw_manifest, dict) else raw_manifest
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("--batch-manifest must be a non-empty list or contain a non-empty 'tracks' list.")
+
+        for idx, item in enumerate(entries):
+            if not isinstance(item, dict):
+                raise ValueError(f"Manifest entry #{idx + 1} must be an object.")
+            name = item.get("name")
+            if not name:
+                raise ValueError(f"Manifest entry #{idx + 1} is missing required 'name'.")
+            out_dir = item.get("out_dir") or args.out_dir
+            if not out_dir:
+                raise ValueError(f"Manifest entry '{name}' has no 'out_dir' and --out-dir was not set.")
+
+            vocal_style = item.get("vocal_style") or args.vocal_style
+            if vocal_style not in VOCAL_ARCHETYPES:
+                raise ValueError(f"Manifest entry '{name}' has invalid vocal_style '{vocal_style}'.")
+
+            lyrics = _load_lyrics(item.get("lyrics_file"), item.get("lyrics"))
+            bpm = int(round(float(item["bpm"]))) if item.get("bpm") is not None else default_bpm
+            key = item.get("key") or default_key
+            mode = item.get("mode") or default_mode
+            ref_audio = item.get("ref_audio") or args.ref_audio
+            ref_audio_path = os.path.abspath(ref_audio) if ref_audio and os.path.exists(ref_audio) else None
+
+            jobs.append(
+                {
+                    "name": name,
+                    "out_dir": os.path.abspath(out_dir),
+                    "lyrics": lyrics,
+                    "lang": item.get("lang") or args.lang,
+                    "vocal_style": vocal_style,
+                    "bpm": bpm,
+                    "key": key,
+                    "mode": mode,
+                    "intensity": default_intensity,
+                    "timbre": default_timbre,
+                    "duration": float(item.get("duration") if item.get("duration") is not None else args.duration),
+                    "seed": int(item.get("seed") if item.get("seed") is not None else (args.seed + idx)),
+                    "caption": build_style_caption(
+                        bpm=bpm,
+                        key=key,
+                        mode=mode,
+                        intensity=default_intensity,
+                        timbre=default_timbre,
+                        vocal_style=vocal_style,
+                        custom_caption=item.get("caption") or args.caption,
+                    ),
+                    "negative_prompt": item.get("negative_prompt") or args.negative_prompt,
+                    "ref_audio": ref_audio_path,
+                    "ref_strength": float(
+                        item.get("ref_strength") if item.get("ref_strength") is not None else args.ref_strength
+                    ),
+                }
+            )
+        return jobs
+
+    if not args.out_dir or not args.name:
+        raise ValueError("--out-dir and --name are required when --batch-manifest is not provided.")
+    if args.count < 1:
+        raise ValueError("--count must be >= 1.")
+
+    lyrics = _load_lyrics(args.lyrics_file, args.lyrics)
+    vocal_cycle = _parse_rotate_vocals(args.rotate_vocals, args.vocal_style)
+    ref_audio_path = os.path.abspath(args.ref_audio) if args.ref_audio and os.path.exists(args.ref_audio) else None
+    out_dir = os.path.abspath(args.out_dir)
+
+    for idx in range(args.count):
+        track_name = args.name if args.count == 1 else f"{args.name}_{idx + 1:02d}"
+        vocal_style = vocal_cycle[idx % len(vocal_cycle)]
+        jobs.append(
+            {
+                "name": track_name,
+                "out_dir": out_dir,
+                "lyrics": lyrics,
+                "lang": args.lang,
+                "vocal_style": vocal_style,
+                "bpm": default_bpm,
+                "key": default_key,
+                "mode": default_mode,
+                "intensity": default_intensity,
+                "timbre": default_timbre,
+                "duration": float(args.duration),
+                "seed": int(args.seed + idx),
+                "caption": build_style_caption(
+                    bpm=default_bpm,
+                    key=default_key,
+                    mode=default_mode,
+                    intensity=default_intensity,
+                    timbre=default_timbre,
+                    vocal_style=vocal_style,
+                    custom_caption=args.caption,
+                ),
+                "negative_prompt": args.negative_prompt,
+                "ref_audio": ref_audio_path,
+                "ref_strength": float(args.ref_strength),
+            }
+        )
+    return jobs
+
+
+def _convert_to_mp3_320(src_audio: str, dst_mp3: str) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        src_audio,
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        "320k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        dst_mp3,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg MP3 conversion failed:\n{proc.stderr}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Generate Balada Romantica x Bolero-Filin vocal tracks using local ACE-Step 1.5."
+    )
+    parser.add_argument("--acestep-dir", default=DEFAULT_ACESTEP_DIR, help="Path to ACE-Step 1.5 directory")
+    parser.add_argument("--profile", default=None, help="Path to profile.json from analyze_mp3.py")
+    parser.add_argument("--lyrics-file", default=None, help="Path to UTF-8 structured lyrics file")
+    parser.add_argument("--lyrics", default=None, help="Inline structured lyrics string")
+    parser.add_argument("--out-dir", default=None, help="Output directory")
+    parser.add_argument("--name", default=None, help="Output base filename (without extension)")
+    parser.add_argument("--lang", default="es", help="Vocal language code (default: es)")
+    parser.add_argument(
+        "--vocal-style",
+        choices=list(VOCAL_ARCHETYPES.keys()),
+        default="solis",
+        help="Bolero/Balada vocal archetype (male, female, or duet)",
+    )
+    parser.add_argument("--list-vocals", action="store_true", help="List all vocal presets and exit")
+    parser.add_argument("--batch-manifest", default=None, help="JSON manifest file for multi-track batch generation")
+    parser.add_argument("--count", type=int, default=1, help="Number of distinct variations to generate (single mode)")
+    parser.add_argument(
+        "--rotate-vocals",
+        default=None,
+        help="Comma-separated vocal presets or 'all' to rotate across --count tracks",
+    )
+    parser.add_argument("--caption", default=None, help="Optional custom Style Prompt override")
+    parser.add_argument("--negative-prompt", default=DEFAULT_NEGATIVE_PROMPT, help="Negative prompt for LM")
+    parser.add_argument("--bpm", type=int, default=None, help="BPM override")
+    parser.add_argument("--key", default=None, help="Musical key override (e.g. D)")
+    parser.add_argument("--mode", choices=["Major", "Minor"], default=None, help="Mode override")
+    parser.add_argument("--duration", type=float, default=180.0, help="Target duration in seconds")
+    parser.add_argument("--seed", type=int, default=2026, help="Base random seed")
+    parser.add_argument("--steps", type=int, default=8, help="Diffusion inference steps (default: 8 for turbo)")
+    parser.add_argument("--ref-audio", default=None, help="Optional reference audio path for timbre guidance")
+    parser.add_argument("--ref-strength", type=float, default=0.2, help="Reference audio strength (0.0-1.0)")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable 5Hz LM and use pure DiT turbo mode")
+    parser.add_argument("--lm-backend", default="pt", choices=["pt", "vllm"], help="LM backend (default: pt)")
+    return parser
+
+
+def main() -> None:
+    if "--list-vocals" in sys.argv[1:]:
+        _print_vocal_presets()
+        return
+
+    parser = _build_parser()
+    args = parser.parse_args()
+
+    profile = _load_profile(args.profile)
+    consensus = profile.get("consensus", {})
+    jobs = _build_jobs(args, consensus)
+
+    acestep_dir = _extract_acestep_dir(sys.argv[1:])
+    _ensure_acestep_runtime(acestep_dir)
+
+    for proxy_var in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]:
+        os.environ.pop(proxy_var, None)
+
+    import torch
+    from acestep.gpu_config import get_gpu_config, set_global_gpu_config
+    from acestep.handler import AceStepHandler
+    from acestep.inference import GenerationConfig, GenerationParams, generate_music
+    from acestep.llm_inference import LLMHandler
+
+    gpu_config = get_gpu_config()
+    set_global_gpu_config(gpu_config)
+
+    print(f"Initializing AceStep DiT handler from '{args.acestep_dir}'...")
+    dit_handler = AceStepHandler()
+    dit_status, dit_ok = dit_handler.initialize_service(
+        project_root=args.acestep_dir,
+        config_path="acestep-v15-turbo",
+        device="cuda",
+        use_flash_attention=False,
+        compile_model=False,
+        offload_to_cpu=True,
+        offload_dit_to_cpu=True,
+    )
+    if not dit_ok:
+        raise RuntimeError(f"DiT initialization failed: {dit_status}")
+    print(f"DiT ready: {dit_status}")
+
+    llm_handler = LLMHandler()
+    lm_ready = False
+    if not args.no_thinking:
+        try:
+            print(f"Initializing 5Hz LM (backend={args.lm_backend}, offload_to_cpu=True)...")
+            lm_status, lm_ok = llm_handler.initialize(
+                checkpoint_dir=os.path.join(args.acestep_dir, "checkpoints"),
+                lm_model_path="acestep-5Hz-lm-1.7B",
+                backend=args.lm_backend,
+                device="cuda",
+                offload_to_cpu=True,
+                dtype=None,
+            )
+            if not lm_ok:
+                raise RuntimeError(f"LM initialization failed: {lm_status}")
+            print(f"LM ready: {lm_status}")
+            lm_ready = True
+        except Exception as exc:
+            print(
+                f"Warning: 5Hz LM initialization failed ({exc}). Using pure DiT turbo mode...",
+                file=sys.stderr,
+            )
+            torch.cuda.empty_cache()
+
+    batch_results = []
+    for idx, job in enumerate(jobs):
+        print(f"\n=== [{idx + 1}/{len(jobs)}] Generating '{job['name']}' ({job['vocal_style']}, seed={job['seed']}) ===")
+        os.makedirs(job["out_dir"], exist_ok=True)
+        keyscale = f"{job['key']} {job['mode']}"
+
+        def _build_params(use_thinking: bool) -> GenerationParams:
+            kwargs = dict(
+                task_type="text2music",
+                caption=job["caption"],
+                lyrics=job["lyrics"],
+                instrumental=False,
+                vocal_language=job["lang"],
+                bpm=job["bpm"],
+                keyscale=keyscale,
+                timesignature="4",
+                duration=job["duration"],
+                inference_steps=int(args.steps),
+                seed=job["seed"],
+                enable_normalization=True,
+                normalization_db=-1.0,
+                thinking=use_thinking,
+                use_cot_metas=False,
+                use_cot_caption=False,
+                use_cot_language=False,
+                lm_negative_prompt=job["negative_prompt"],
+            )
+            if job["ref_audio"]:
+                kwargs["reference_audio"] = job["ref_audio"]
+                kwargs["audio_cover_strength"] = job["ref_strength"]
+            return GenerationParams(**kwargs)
+
+        gen_config = GenerationConfig(
+            batch_size=1,
+            use_random_seed=False,
+            seeds=[job["seed"]],
+            audio_format="wav",
+        )
+
+        thinking_used = False
+        result = None
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            if lm_ready:
+                try:
+                    result = generate_music(
+                        dit_handler,
+                        llm_handler,
+                        _build_params(use_thinking=True),
+                        gen_config,
+                        save_dir=tmp_dir,
+                    )
+                    if not result.success or not result.audios:
+                        raise RuntimeError(result.error or result.status_message or "LM+DiT generation failed")
+                    thinking_used = True
+                except Exception as exc:
+                    print(
+                        f"Warning: 5Hz LM inference failed ({exc}). Falling back to pure DiT turbo mode...",
+                        file=sys.stderr,
+                    )
+                    torch.cuda.empty_cache()
+                    result = None
+
+            if result is None:
+                result = generate_music(
+                    dit_handler,
+                    llm_handler,
+                    _build_params(use_thinking=False),
+                    gen_config,
+                    save_dir=tmp_dir,
+                )
+                if not result.success or not result.audios:
+                    raise RuntimeError(result.error or result.status_message or "DiT generation failed")
+
+            raw_audio_path = result.audios[0]["path"]
+            out_mp3 = os.path.join(job["out_dir"], f"{job['name']}_vocal.mp3")
+            _convert_to_mp3_320(raw_audio_path, out_mp3)
+            if os.path.exists(raw_audio_path):
+                os.remove(raw_audio_path)
+
+        meta_path = os.path.join(job["out_dir"], f"{job['name']}_vocal_meta.json")
+        meta = {
+            "name": job["name"],
+            "output_mp3": out_mp3,
+            "vocal_language": job["lang"],
+            "vocal_style": job["vocal_style"],
+            "bpm": job["bpm"],
+            "keyscale": keyscale,
+            "timesignature": "4/4",
+            "duration_requested_sec": job["duration"],
+            "seed": job["seed"],
+            "steps": int(args.steps),
+            "thinking_used": thinking_used,
+            "reference_audio": job["ref_audio"],
+            "caption": job["caption"],
+            "negative_prompt": job["negative_prompt"],
+            "lyrics": job["lyrics"],
+            "profile_consensus": consensus,
+            "time_costs": result.extra_outputs.get("time_costs", {}),
+        }
+        Path(meta_path).write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Saved vocal MP3: {out_mp3}")
+        print(f"Saved metadata : {meta_path}")
+
+        batch_results.append(
+            {
+                "name": job["name"],
+                "vocal_style": job["vocal_style"],
+                "lang": job["lang"],
+                "seed": job["seed"],
+                "output_mp3": out_mp3,
+                "meta_path": meta_path,
+                "time_costs": meta["time_costs"],
+            }
+        )
+        torch.cuda.empty_cache()
+
+    if len(jobs) > 1:
+        summary_dir = os.path.abspath(args.out_dir) if args.out_dir else jobs[0]["out_dir"]
+        os.makedirs(summary_dir, exist_ok=True)
+        summary_path = os.path.join(summary_dir, "batch_summary.json")
+        Path(summary_path).write_text(
+            json.dumps({"total_tracks": len(batch_results), "tracks": batch_results}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print(f"\nBatch complete! Summary saved to: {summary_path}")
+
+
+if __name__ == "__main__":
+    main()
