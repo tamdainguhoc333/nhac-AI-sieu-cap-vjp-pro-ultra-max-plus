@@ -1,4 +1,4 @@
-# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.1)
+# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.2)
 
 ## 1. Bộ phân tích âm thanh (`scripts/analyze_mp3.py`)
 - **Giải mã an toàn:** Ưu tiên `librosa.load(sr=22050, mono=True, duration=120s)`; tự động chuyển sang `ffmpeg -> wav` tạm nếu gặp định dạng đặc biệt.
@@ -18,6 +18,7 @@
   - Cơ chế tự động fallback: nếu 5Hz LM gặp lỗi hoặc OOM, giải phóng VRAM (`torch.cuda.empty_cache()`) và chạy lại ở chế độ pure DiT turbo (`thinking=False`).
 - **Bảo toàn nguyên tắc không sao chép giai điệu:** Luôn chạy `task_type="text2music"`; chỉ dùng `--ref-audio` (nếu có) với `audio_cover_strength=0.2` để gợi ý âm sắc nhẹ.
 - **Hậu kỳ Audio:** Chuẩn hóa độ lớn `-1.0 dBFS` trong ACE-Step, sau đó xuất MP3 stereo 44.1 kHz / 320 kbps qua `ffmpeg -codec:a libmp3lame -b:a 320k`.
+- **Xuất phụ đề khớp giọng hát (`scripts/export_synced_lyrics.py`):** Dùng `faster-whisper` (`small`, tự fallback CPU `int8` nếu CUDA gặp lỗi) căn chỉnh đơn điệu lời gốc với từ có mốc thời gian, nội suy khoảng trống, xuất `<ten_bai>.srt`, `<ten_bai>.lrc` và tùy chọn `<ten_bai>_bilingual.srt` song ngữ.
 
 ## 3. Bộ Sáng tác & Xuất MIDI DAW tùy chọn (`scripts/compose_and_render.py`)
 - **Cấu trúc 52 ô nhịp (`4/4`):** `Intro (4)` → `Verse 1 (8)` → `Verse 2 (8)` → `Pre-Chorus (4)` → `Chorus (8)` → `Requinto Interlude (8)` → `Final Chorus (8)` → `Outro (4)`.

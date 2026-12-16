@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -322,6 +323,69 @@ def _convert_to_mp3_320(src_audio: str, dst_mp3: str) -> None:
         raise RuntimeError(f"ffmpeg MP3 conversion failed:\n{proc.stderr}")
 
 
+def _find_lyrics_python(acestep_dir: str) -> str:
+    """Return system Python (which has faster-whisper) rather than ACE-Step embedded Python."""
+    embedded_py = os.path.normcase(os.path.abspath(os.path.join(acestep_dir, "python_embeded", "python.exe")))
+    which_py = shutil.which("python")
+    if which_py and os.path.normcase(os.path.abspath(which_py)) != embedded_py:
+        return which_py
+    local_py312 = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312\python.exe")
+    if os.path.exists(local_py312):
+        return local_py312
+    return sys.executable
+
+
+def _export_synced_subtitles(
+    acestep_dir: str,
+    audio_mp3: str,
+    lyrics_text: str,
+    out_dir: str,
+    name: str,
+    lang: str,
+    whisper_model: str,
+) -> tuple[str | None, str | None]:
+    """Run export_synced_lyrics.py to produce <name>.srt and <name>.lrc."""
+    export_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "export_synced_lyrics.py")
+    if not os.path.exists(export_script):
+        return None, None
+
+    py_exe = _find_lyrics_python(acestep_dir)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
+        tmp.write(lyrics_text)
+        tmp_lyrics = tmp.name
+
+    try:
+        cmd = [
+            py_exe,
+            export_script,
+            "--audio",
+            audio_mp3,
+            "--lyrics-file",
+            tmp_lyrics,
+            "--out-dir",
+            out_dir,
+            "--name",
+            name,
+            "--lang",
+            lang,
+            "--whisper-model",
+            whisper_model,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            print(f"Warning: Subtitles export returned {proc.returncode}: {proc.stderr}", file=sys.stderr)
+            return None, None
+        srt_path = os.path.join(out_dir, f"{name}.srt")
+        lrc_path = os.path.join(out_dir, f"{name}.lrc")
+        return (
+            srt_path if os.path.exists(srt_path) else None,
+            lrc_path if os.path.exists(lrc_path) else None,
+        )
+    finally:
+        if os.path.exists(tmp_lyrics):
+            os.remove(tmp_lyrics)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Generate Balada Romantica x Bolero-Filin vocal tracks using local ACE-Step 1.5."
@@ -359,6 +423,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ref-strength", type=float, default=0.2, help="Reference audio strength (0.0-1.0)")
     parser.add_argument("--no-thinking", action="store_true", help="Disable 5Hz LM and use pure DiT turbo mode")
     parser.add_argument("--lm-backend", default="pt", choices=["pt", "vllm"], help="LM backend (default: pt)")
+    parser.add_argument("--no-export-lyrics", action="store_true", help="Skip automatic .srt and .lrc export")
+    parser.add_argument("--whisper-model", default="small", help="faster-whisper model for .srt/.lrc sync (default: small)")
     return parser
 
 
@@ -507,10 +573,30 @@ def main() -> None:
             if os.path.exists(raw_audio_path):
                 os.remove(raw_audio_path)
 
+        torch.cuda.empty_cache()
+
+        srt_path, lrc_path = None, None
+        if not args.no_export_lyrics:
+            try:
+                print(f"Exporting synced .srt / .lrc lyrics ({args.whisper_model})...")
+                srt_path, lrc_path = _export_synced_subtitles(
+                    acestep_dir=args.acestep_dir,
+                    audio_mp3=out_mp3,
+                    lyrics_text=job["lyrics"],
+                    out_dir=job["out_dir"],
+                    name=job["name"],
+                    lang=job["lang"],
+                    whisper_model=args.whisper_model,
+                )
+            except Exception as exc:
+                print(f"Warning: Failed to export synced subtitles ({exc})", file=sys.stderr)
+
         meta_path = os.path.join(job["out_dir"], f"{job['name']}_vocal_meta.json")
         meta = {
             "name": job["name"],
             "output_mp3": out_mp3,
+            "srt_path": srt_path,
+            "lrc_path": lrc_path,
             "vocal_language": job["lang"],
             "vocal_style": job["vocal_style"],
             "bpm": job["bpm"],
@@ -529,6 +615,10 @@ def main() -> None:
         }
         Path(meta_path).write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Saved vocal MP3: {out_mp3}")
+        if srt_path:
+            print(f"Saved SRT      : {srt_path}")
+        if lrc_path:
+            print(f"Saved LRC      : {lrc_path}")
         print(f"Saved metadata : {meta_path}")
 
         batch_results.append(
@@ -538,11 +628,12 @@ def main() -> None:
                 "lang": job["lang"],
                 "seed": job["seed"],
                 "output_mp3": out_mp3,
+                "srt_path": srt_path,
+                "lrc_path": lrc_path,
                 "meta_path": meta_path,
                 "time_costs": meta["time_costs"],
             }
         )
-        torch.cuda.empty_cache()
 
     if len(jobs) > 1:
         summary_dir = os.path.abspath(args.out_dir) if args.out_dir else jobs[0]["out_dir"]

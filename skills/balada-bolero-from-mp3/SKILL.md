@@ -8,13 +8,14 @@ description: >-
   chế độ batch, MIDI đa track (`.mid`) và bản đồ hợp âm (`_blueprint.md`).
 ---
 
-# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.1)
+# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.2)
 
 ## Mục tiêu
 Nhận 1 hoặc nhiều tệp `.mp3` mẫu từ người dùng, trích xuất đặc trưng phong cách bằng `librosa`, tự động sáng tác lời mới hoàn toàn theo chuẩn `balada-bolero-lyric-structure` & `balada-bolero-vocal-direction`, và sinh trực tiếp **1 hoặc nhiều bản nhạc mới có giọng hát AI** (nạp model 1 lần cho chế độ batch) bằng **ACE-Step 1.5** cục bộ (`D:\ACE Step`):
 1. `<ten_bai>_vocal.mp3` (Audio stereo 320 kbps, 44.1 kHz có giọng hát AI + phối khí Balada–Bolero).
-2. `<ten_bai>_vocal_meta.json` (Thông số sinh nhạc, Style Prompt, lời bài hát, hồ sơ phân tích) và `batch_summary.json` khi chạy nhiều bài.
-3. *(Tùy chọn mở DAW)* `<ten_bai>.mid` + `<ten_bai>_blueprint.md` (Standard MIDI Type 1 & bản đồ hợp âm 52 ô nhịp).
+2. `<ten_bai>.srt` & `<ten_bai>.lrc` (Lời bài hát khớp mốc thời gian thật theo giọng hát AI bằng `faster-whisper`, hỗ trợ thêm `<ten_bai>_bilingual.srt` song ngữ khi truyền `--translation-file`).
+3. `<ten_bai>_vocal_meta.json` (Thông số sinh nhạc, Style Prompt, lời bài hát, hồ sơ phân tích) và `batch_summary.json` khi chạy nhiều bài.
+4. *(Tùy chọn mở DAW)* `<ten_bai>.mid` + `<ten_bai>_blueprint.md` (Standard MIDI Type 1 & bản đồ hợp âm 52 ô nhịp).
 
 ## Dữ liệu cần cung cấp
 - **Tệp tham chiếu:** 1 hoặc nhiều đường dẫn file `.mp3` (hoặc `.wav`, `.m4a`, `.flac`).
@@ -39,7 +40,7 @@ Xem nhanh toàn bộ danh sách trên CLI:
 python ./scripts/generate_vocal_track.py --list-vocals
 ```
 
-## Quy trình thực hiện (v2.1)
+## Quy trình thực hiện (v2.2)
 1. **Phân tích các file MP3 mẫu** để tạo tệp hồ sơ phong cách `profile.json`:
    ```bash
    python ./scripts/analyze_mp3.py --inputs "<file1.mp3>" "<file2.mp3>" --out "<out_dir>/profile.json"
@@ -58,6 +59,11 @@ python ./scripts/generate_vocal_track.py --list-vocals
      ```bash
      python ./scripts/generate_vocal_track.py --profile "<out_dir>/profile.json" --batch-manifest "<out_dir>/manifest.json" --out-dir "<out_dir>"
      ```
+   - **Xuất phụ đề song ngữ `.srt` / `.lrc` riêng (tùy chọn):**
+     ```bash
+     python ./scripts/export_synced_lyrics.py --audio "<out_dir>/<ten_bai>_vocal.mp3" --lyrics-file "<out_dir>/<ten_bai>_lyrics.txt" --translation-file "<out_dir>/<ten_bai>_vi.txt" --lang es
+     ```
+     *(Mặc định `generate_vocal_track.py` đã tự động xuất `<ten_bai>.srt` và `<ten_bai>.lrc`; thêm `--no-export-lyrics` nếu muốn bỏ qua).*
 4. **Xuất thêm MIDI & Blueprint cho DAW (tùy chọn):**
    ```bash
    python ./scripts/compose_and_render.py --profile "<out_dir>/profile.json" --out-dir "<out_dir>" --name "<ten_bai>" --seed 101
