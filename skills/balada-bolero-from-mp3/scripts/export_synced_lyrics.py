@@ -7,8 +7,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
+
+import numpy as np
+import soundfile as sf
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -60,6 +64,36 @@ def get_audio_duration(audio_path: str) -> float:
     return 180.0
 
 
+def _load_audio_16k_mono(audio_path: str) -> np.ndarray:
+    """Decode audio to 16kHz mono float32 numpy array via ffmpeg, bypassing PyAV metadata_errors."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_wav = tmp.name
+    try:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            audio_path,
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "wav",
+            tmp_wav,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg 16kHz decode failed:\n{proc.stderr}")
+        audio, _sr = sf.read(tmp_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = np.mean(audio, axis=1)
+        return audio.astype(np.float32, copy=False)
+    finally:
+        if os.path.exists(tmp_wav):
+            os.remove(tmp_wav)
+
+
 def transcribe_with_faster_whisper(
     audio_path: str,
     lang: str,
@@ -69,6 +103,8 @@ def transcribe_with_faster_whisper(
 ) -> tuple[list[tuple[float, float, str]], list[tuple[float, float, str]], str]:
     """Return (timed_words, timed_segments, engine_label)."""
     from faster_whisper import WhisperModel
+
+    audio_16k = _load_audio_16k_mono(audio_path)
 
     attempts = (
         [("cuda", "float16"), ("cpu", "int8")]
@@ -81,7 +117,7 @@ def transcribe_with_faster_whisper(
         try:
             model = WhisperModel(model_size, device=dev, compute_type=compute)
             segments_iter, _ = model.transcribe(
-                audio_path,
+                audio_16k,
                 language=lang,
                 word_timestamps=True,
                 vad_filter=True,
