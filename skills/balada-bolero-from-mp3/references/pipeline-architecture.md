@@ -1,4 +1,4 @@
-# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.2)
+# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.3)
 
 ## 1. Bộ phân tích âm thanh (`scripts/analyze_mp3.py`)
 - **Giải mã an toàn:** Ưu tiên `librosa.load(sr=22050, mono=True, duration=120s)`; tự động chuyển sang `ffmpeg -> wav` tạm nếu gặp định dạng đặc biệt.
@@ -10,8 +10,11 @@
 - **Runtime tự động:** Tự động phát hiện và chuyển tiếp sang `D:\ACE Step\python_embeded\python.exe` (PyTorch + CUDA) mà không cần cài thêm thư viện vào Python toàn cục.
 - **Bộ Preset Giọng Hát Đa Dạng:** Hỗ trợ 10 preset (`solis`, `jose`, `luismiguel`, `bohemio`, `female_warm`, `female_dramatic`, `female_intimate`, `modern`, `duet_mf`, `trio_male`) phủ đủ giọng Nam, Nữ và Song/Tam ca.
 - **Chế độ Batch Nạp Model 1 Lần:** Hỗ trợ `--count` + `--rotate-vocals` (xoay vòng preset & seed) và `--batch-manifest` (danh sách JSON từng bài riêng biệt về lời, giọng, BPM, tone). Khởi tạo `AceStepHandler` và `LLMHandler` một lần duy nhất, giải phóng cache (`torch.cuda.empty_cache()`) giữa các bài và xuất `batch_summary.json`.
+- **Độ dài linh hoạt & Bố cục 5 phần (`v2.3`):**
+  - `--duration auto` (mặc định) gửi `duration=-1.0` và `use_cot_metas=True` (vẫn khóa sẵn `bpm`, `keyscale`, `timesignature`, `caption`, `vocal_language`) để 5Hz LM tự quyết định thời lượng tự nhiên theo lời nhạc; ngoài ra hỗ trợ `--duration 3:18` / `--duration 198` hoặc `--duration-range 155-235` (tự tránh bội số tròn 30s).
+  - `--structure-preset classic_break` (mặc định) chèn chỉ dẫn phối khí: intro ngắn ~5s → hát phần 1 → đoạn nghỉ nhạc cụ (requinto + piano ~15s không lời) → hát phần 2 cao trào → outro nhạc cụ ~8s.
 - **Mô hình sử dụng:**
-  - DiT: `acestep-v15-turbo` (8 bước khuếch tán, `use_cot_metas=False`, `use_cot_caption=False`, `use_cot_language=False` để giữ nguyên BPM/Key/Language từ hồ sơ Balada–Bolero).
+  - DiT: `acestep-v15-turbo` (8 bước khuếch tán, `use_cot_caption=False`, `use_cot_language=False` để giữ nguyên BPM/Key/Language từ hồ sơ Balada–Bolero; `use_cot_metas=True` chỉ bật khi `--duration auto`).
   - 5Hz LM: `acestep-5Hz-lm-1.7B` chạy với `backend="pt"` (tránh pre-allocate KV cache của `vllm` trên GPU 8 GB VRAM).
 - **Tối ưu 8 GB VRAM (RTX 3070 Laptop):**
   - Bật `offload_to_cpu=True` và `offload_dit_to_cpu=True` cho DiT và LM, tắt `compile_model` và `flash_attention`.

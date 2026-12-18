@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -65,6 +66,67 @@ VOCAL_ARCHETYPES = {
 }
 
 DISTINCT_VOCAL_PRESETS = [k for k in VOCAL_ARCHETYPES if k != "modern"]
+
+STRUCTURE_PRESETS = {
+    "classic_break": (
+        "short 5-second acoustic guitar intro, vocal part one, "
+        "clear 15-second instrumental requinto and piano interlude break with no vocals in the middle, "
+        "vocal part two with emotional climax, gentle 8-second instrumental outro fade with no vocals"
+    ),
+    "standard": "",
+}
+
+
+def _parse_duration_value(raw: object) -> float:
+    """Parse duration from 'auto', numeric seconds, or 'MM:SS' into float seconds (-1.0 for auto)."""
+    if raw is None:
+        return -1.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return -1.0
+        if val > 480.0:
+            raise ValueError(f"Duration {val}s exceeds 480s maximum.")
+        return val
+
+    text = str(raw).strip().lower()
+    if not text or text == "auto":
+        return -1.0
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid MM:SS duration format: '{raw}'")
+        mins = int(parts[0])
+        secs = float(parts[1])
+        val = mins * 60.0 + secs
+    else:
+        val = float(text)
+
+    if val <= 0:
+        return -1.0
+    if val > 480.0:
+        raise ValueError(f"Duration {val}s exceeds 480s maximum.")
+    return val
+
+
+def _pick_duration_from_range(range_spec: str, seed: int, idx: int) -> float:
+    """Pick a deterministic non-round duration in seconds from a 'MIN-MAX' spec."""
+    parts = [p.strip() for p in range_spec.split("-", 1)]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Invalid --duration-range '{range_spec}'. Expected 'MIN-MAX', e.g. '155-235'.")
+    min_s = int(round(_parse_duration_value(parts[0])))
+    max_s = int(round(_parse_duration_value(parts[1])))
+    if min_s <= 0 or max_s < min_s:
+        raise ValueError(f"Invalid --duration-range bounds '{range_spec}'.")
+
+    rng = random.Random(seed * 7919 + idx)
+    chosen = rng.randint(min_s, max_s)
+    if chosen % 30 == 0:
+        if chosen + 3 <= max_s:
+            chosen += 3
+        elif chosen - 3 >= min_s:
+            chosen -= 3
+    return float(chosen)
 
 
 def _print_vocal_presets() -> None:
@@ -129,6 +191,7 @@ def build_style_caption(
     timbre: str,
     vocal_style: str,
     custom_caption: str | None = None,
+    structure_preset: str = "classic_break",
 ) -> str:
     """Build a Balada Romantica x Bolero-Filin Style Prompt from profile & archetype."""
     if custom_caption and custom_caption.strip():
@@ -146,12 +209,18 @@ def build_style_caption(
         "bright": "crisp acoustic clarity, shimmering strings",
     }.get(timbre, "rich balanced studio acoustics")
 
-    return (
-        f"Romantic Latin Ballad, Classic Bolero-Filin, {bpm} BPM, 4/4, {key} {mode}, "
-        "nylon acoustic guitar arpeggio, requinto guitar fills, warm grand piano, "
-        "upright bass, soft bongo martillo, subtle maracas, lush orchestral strings, "
-        f"{vocal_desc}, {intensity_desc}, {timbre_desc}"
-    )
+    parts = [
+        f"Romantic Latin Ballad, Classic Bolero-Filin, {bpm} BPM, 4/4, {key} {mode}",
+        "nylon acoustic guitar arpeggio, requinto guitar fills, warm grand piano",
+        "upright bass, soft bongo martillo, subtle maracas, lush orchestral strings",
+        vocal_desc,
+        intensity_desc,
+        timbre_desc,
+    ]
+    structure_desc = STRUCTURE_PRESETS.get(structure_preset, "")
+    if structure_desc:
+        parts.append(structure_desc)
+    return ", ".join(parts)
 
 
 def _load_profile(profile_path: str | None) -> dict:
@@ -186,6 +255,26 @@ def _parse_rotate_vocals(rotate_spec: str | None, default_style: str) -> list[st
             f"Valid options: {list(VOCAL_ARCHETYPES.keys())}"
         )
     return styles or [default_style]
+
+
+def _resolve_job_duration(
+    item_duration: object,
+    item_range: str | None,
+    arg_duration: str,
+    arg_range: str | None,
+    seed: int,
+    idx: int,
+) -> tuple[float, str]:
+    """Resolve duration (seconds, or -1.0 for auto) and duration_mode ('fixed'|'range'|'auto')."""
+    if item_duration is not None:
+        val = _parse_duration_value(item_duration)
+        return val, ("auto" if val <= 0 else "fixed")
+    if item_range:
+        return _pick_duration_from_range(item_range, seed, idx), "range"
+    if arg_range:
+        return _pick_duration_from_range(arg_range, seed, idx), "range"
+    val = _parse_duration_value(arg_duration)
+    return val, ("auto" if val <= 0 else "fixed")
 
 
 def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
@@ -225,6 +314,18 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
             mode = item.get("mode") or default_mode
             ref_audio = item.get("ref_audio") or args.ref_audio
             ref_audio_path = os.path.abspath(ref_audio) if ref_audio and os.path.exists(ref_audio) else None
+            seed = int(item.get("seed") if item.get("seed") is not None else (args.seed + idx))
+            duration_val, duration_mode = _resolve_job_duration(
+                item_duration=item.get("duration"),
+                item_range=item.get("duration_range"),
+                arg_duration=args.duration,
+                arg_range=args.duration_range,
+                seed=seed,
+                idx=idx,
+            )
+            structure_preset = item.get("structure_preset") or args.structure_preset
+            if structure_preset not in STRUCTURE_PRESETS:
+                raise ValueError(f"Manifest entry '{name}' has invalid structure_preset '{structure_preset}'.")
 
             jobs.append(
                 {
@@ -238,8 +339,10 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
                     "mode": mode,
                     "intensity": default_intensity,
                     "timbre": default_timbre,
-                    "duration": float(item.get("duration") if item.get("duration") is not None else args.duration),
-                    "seed": int(item.get("seed") if item.get("seed") is not None else (args.seed + idx)),
+                    "duration": duration_val,
+                    "duration_mode": duration_mode,
+                    "structure_preset": structure_preset,
+                    "seed": seed,
                     "caption": build_style_caption(
                         bpm=bpm,
                         key=key,
@@ -248,6 +351,7 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
                         timbre=default_timbre,
                         vocal_style=vocal_style,
                         custom_caption=item.get("caption") or args.caption,
+                        structure_preset=structure_preset,
                     ),
                     "negative_prompt": item.get("negative_prompt") or args.negative_prompt,
                     "ref_audio": ref_audio_path,
@@ -271,6 +375,15 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     for idx in range(args.count):
         track_name = args.name if args.count == 1 else f"{args.name}_{idx + 1:02d}"
         vocal_style = vocal_cycle[idx % len(vocal_cycle)]
+        seed = int(args.seed + idx)
+        duration_val, duration_mode = _resolve_job_duration(
+            item_duration=None,
+            item_range=None,
+            arg_duration=args.duration,
+            arg_range=args.duration_range,
+            seed=seed,
+            idx=idx,
+        )
         jobs.append(
             {
                 "name": track_name,
@@ -283,8 +396,10 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
                 "mode": default_mode,
                 "intensity": default_intensity,
                 "timbre": default_timbre,
-                "duration": float(args.duration),
-                "seed": int(args.seed + idx),
+                "duration": duration_val,
+                "duration_mode": duration_mode,
+                "structure_preset": args.structure_preset,
+                "seed": seed,
                 "caption": build_style_caption(
                     bpm=default_bpm,
                     key=default_key,
@@ -293,6 +408,7 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
                     timbre=default_timbre,
                     vocal_style=vocal_style,
                     custom_caption=args.caption,
+                    structure_preset=args.structure_preset,
                 ),
                 "negative_prompt": args.negative_prompt,
                 "ref_audio": ref_audio_path,
@@ -416,7 +532,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bpm", type=int, default=None, help="BPM override")
     parser.add_argument("--key", default=None, help="Musical key override (e.g. D)")
     parser.add_argument("--mode", choices=["Major", "Minor"], default=None, help="Mode override")
-    parser.add_argument("--duration", type=float, default=180.0, help="Target duration in seconds")
+    parser.add_argument(
+        "--duration",
+        type=str,
+        default="auto",
+        help="Target duration: 'auto' (5Hz LM picks natural length), seconds (e.g. 198), or 'MM:SS' (e.g. '3:18')",
+    )
+    parser.add_argument(
+        "--duration-range",
+        default=None,
+        help="Pick deterministic natural duration in MIN-MAX range per track (e.g. '155-235' or '2:35-3:55')",
+    )
+    parser.add_argument(
+        "--structure-preset",
+        choices=list(STRUCTURE_PRESETS.keys()),
+        default="classic_break",
+        help="Arrangement structure cue injected into Style Prompt (default: classic_break)",
+    )
     parser.add_argument("--seed", type=int, default=2026, help="Base random seed")
     parser.add_argument("--steps", type=int, default=8, help="Diffusion inference steps (default: 8 for turbo)")
     parser.add_argument("--ref-audio", default=None, help="Optional reference audio path for timbre guidance")
@@ -501,6 +633,20 @@ def main() -> None:
         keyscale = f"{job['key']} {job['mode']}"
 
         def _build_params(use_thinking: bool) -> GenerationParams:
+            if job["duration"] <= 0:
+                if use_thinking:
+                    target_duration = -1.0
+                    use_cot_metas = True
+                else:
+                    fallback_sec = random.Random(job["seed"]).randint(168, 224)
+                    if fallback_sec % 30 == 0:
+                        fallback_sec += 3
+                    target_duration = float(fallback_sec)
+                    use_cot_metas = False
+            else:
+                target_duration = job["duration"]
+                use_cot_metas = False
+
             kwargs = dict(
                 task_type="text2music",
                 caption=job["caption"],
@@ -510,13 +656,13 @@ def main() -> None:
                 bpm=job["bpm"],
                 keyscale=keyscale,
                 timesignature="4",
-                duration=job["duration"],
+                duration=target_duration,
                 inference_steps=int(args.steps),
                 seed=job["seed"],
                 enable_normalization=True,
                 normalization_db=-1.0,
                 thinking=use_thinking,
-                use_cot_metas=False,
+                use_cot_metas=use_cot_metas,
                 use_cot_caption=False,
                 use_cot_language=False,
                 lm_negative_prompt=job["negative_prompt"],
@@ -603,6 +749,8 @@ def main() -> None:
             "keyscale": keyscale,
             "timesignature": "4/4",
             "duration_requested_sec": job["duration"],
+            "duration_mode": job["duration_mode"],
+            "structure_preset": job["structure_preset"],
             "seed": job["seed"],
             "steps": int(args.steps),
             "thinking_used": thinking_used,
