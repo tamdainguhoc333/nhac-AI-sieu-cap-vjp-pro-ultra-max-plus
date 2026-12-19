@@ -1,4 +1,4 @@
-# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.5.1)
+# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.6)
 
 ## 1. Bộ phân tích âm thanh (`scripts/analyze_mp3.py`)
 - **Giải mã an toàn:** Ưu tiên `librosa.load(sr=22050, mono=True, duration=120s)`; tự động chuyển sang `ffmpeg -> wav` tạm nếu gặp định dạng đặc biệt.
@@ -15,7 +15,7 @@
   - `--structure-preset classic_break` (mặc định) chèn chỉ dẫn phối khí: intro ngắn ~5s → hát phần 1 → đoạn nghỉ nhạc cụ (requinto + piano ~15s không lời) → hát phần 2 cao trào → outro nhạc cụ ~8s.
 - **Tối ưu chất giọng 4 lớp (`v2.5.1`):**
   1. **SFT Deep Tuning:** `--quality studio` dùng **`acestep-v15-sft`** với **`60` bước khuếch tán**, solver **`ode`** (mặc định an toàn — tránh lỗi upstream ACE-Step khiến `sde` + `shift!=1.0` gây rè/nhiễu tĩnh), **`cfg_interval_end=1.0`**, `use_adg=True`, `guidance_scale=7.0`, `shift=3.0` (chọn `--quality fast` để dùng `acestep-v15-turbo` 8 bước `ode`).
-  2. **5Hz LM tối ưu theo VRAM (`--lm-model auto`):** tự động chọn **`acestep-5Hz-lm-4B`** trên GPU >=11 GB VRAM và **`acestep-5Hz-lm-1.7B`** trên GPU <=10 GB (vẫn cho phép ép `--lm-model acestep-5Hz-lm-4B`).
+  2. **5Hz LM tự chọn theo số bài (`--lm-model auto`, v2.6):** chạy **1 bài** → **Chế độ 4** (`acestep-5Hz-lm-4B`, nếu đã tải); chạy **batch nhiều bài** (`--count > 1` / `--batch-manifest`) → **Chế độ 3** (`acestep-5Hz-lm-1.7B`). Luôn ghi đè được bằng `--lm-model 4b|1.7b|0.6b` hoặc tên checkpoint đầy đủ (kể cả ép Chế độ 4 cho batch).
   3. **Tách & Master riêng Vocal (`scripts/polish_vocal_stem.py`):** tách `vocals.wav` / `no_vocals.wav` bằng **Demucs (`htdemucs`)**, lọc de-ess/ấm/compressor/plate-reverb riêng cho track vocal (giữ nguyên độ sáng nhạc cụ), rồi mix lại xuất MP3 320 kbps (tắt bằng `--no-vocal-polish`).
   4. **Cổng RVC v2 tùy chọn (`--rvc-model`):** phủ giọng ca sĩ cố định lên `vocals.wav` cho bài solo (tự động bỏ qua đối với `duet_mf` và `trio_male`).
   - **Chống clipping / rè giọng:** `latent_rescale=0.95`, `normalization_db=-1.5`, mở rộng Negative Prompt chặn lỗi `metallic vocal, robotic voice, buzzing, clipping, distortion, harsh sibilance, digital artifacts, vocoder`, và tự động gấp BPM đồng thuận về dải hát tự nhiên Bolero-Filin (72–88 BPM, bỏ qua bằng `--keep-raw-bpm`).

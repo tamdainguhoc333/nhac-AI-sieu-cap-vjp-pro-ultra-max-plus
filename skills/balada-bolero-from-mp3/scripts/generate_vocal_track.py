@@ -463,12 +463,18 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     return jobs
 
 
-def _resolve_lm_model(acestep_dir: str, lm_model_arg: str, vram_gb: float = 0.0) -> str:
-    """Resolve 5Hz LM model path; 'auto' picks 4B only on >=11 GB VRAM GPUs, else 1.7B."""
-    if lm_model_arg and lm_model_arg != "auto":
-        return lm_model_arg.strip()
+def _resolve_lm_model(acestep_dir: str, lm_model_arg: str, num_jobs: int = 1) -> str:
+    """Resolve 5Hz LM: 'auto' = 4B (Mode 4) for a single track, 1.7B (Mode 3) for batch."""
+    aliases = {
+        "4b": "acestep-5Hz-lm-4B",
+        "1.7b": "acestep-5Hz-lm-1.7B",
+        "0.6b": "acestep-5Hz-lm-0.6B",
+    }
+    if lm_model_arg and lm_model_arg.strip().lower() != "auto":
+        key = lm_model_arg.strip()
+        return aliases.get(key.lower(), key)
     lm_4b = os.path.join(acestep_dir, "checkpoints", "acestep-5Hz-lm-4B")
-    if os.path.isdir(lm_4b) and vram_gb >= 11.0:
+    if num_jobs == 1 and os.path.isdir(lm_4b):
         return "acestep-5Hz-lm-4B"
     return "acestep-5Hz-lm-1.7B"
 
@@ -676,7 +682,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lm-model",
         default="auto",
-        help="5Hz LM checkpoint: 'auto' (4B on >=11GB VRAM, 1.7B otherwise), 'acestep-5Hz-lm-4B', 'acestep-5Hz-lm-1.7B', or 'acestep-5Hz-lm-0.6B'",
+        help="5Hz LM checkpoint: 'auto' (Mode 4 / 4B for a single track, Mode 3 / 1.7B for batch), or explicit '4b'/'1.7b'/'0.6b'/'acestep-5Hz-lm-4B'",
     )
     parser.add_argument("--no-clean-vocal", action="store_true", help="Disable FFmpeg de-ess/warm mastering filter chain")
     parser.add_argument("--no-vocal-polish", action="store_true", help="Disable Demucs vocal stem mastering in studio mode")
@@ -742,7 +748,7 @@ def main() -> None:
     latent_rescale = 0.95
     normalization_db = -1.5
     vram_gb = float(getattr(gpu_config, "gpu_memory_gb", 0.0) or 0.0)
-    selected_lm_model = _resolve_lm_model(args.acestep_dir, args.lm_model, vram_gb=vram_gb)
+    selected_lm_model = _resolve_lm_model(args.acestep_dir, args.lm_model, num_jobs=len(jobs))
 
     print(
         f"Initializing AceStep DiT handler from '{args.acestep_dir}' "
