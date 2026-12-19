@@ -8,7 +8,7 @@ description: >-
   chế độ batch, MIDI đa track (`.mid`) và bản đồ hợp âm (`_blueprint.md`).
 ---
 
-# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.3)
+# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.4)
 
 ## Mục tiêu
 Nhận 1 hoặc nhiều tệp `.mp3` mẫu từ người dùng, trích xuất đặc trưng phong cách bằng `librosa`, tự động sáng tác lời mới hoàn toàn theo chuẩn `balada-bolero-lyric-structure` & `balada-bolero-vocal-direction`, và sinh trực tiếp **1 hoặc nhiều bản nhạc mới có giọng hát AI** (nạp model 1 lần cho chế độ batch) bằng **ACE-Step 1.5** cục bộ (`D:\ACE Step`):
@@ -40,7 +40,7 @@ Xem nhanh toàn bộ danh sách trên CLI:
 python ./scripts/generate_vocal_track.py --list-vocals
 ```
 
-## Quy trình thực hiện (v2.3)
+## Quy trình thực hiện (v2.4)
 1. **Phân tích các file MP3 mẫu** để tạo tệp hồ sơ phong cách `profile.json`:
    ```bash
    python ./scripts/analyze_mp3.py --inputs "<file1.mp3>" "<file2.mp3>" --out "<out_dir>/profile.json"
@@ -51,10 +51,10 @@ python ./scripts/generate_vocal_track.py --list-vocals
    - **Nhạc dạo nghỉ ngắt hơi (12–20 giây):** `[Instrumental Break]` + `[Requinto Guitar Solo]` *(không lời)*
    - **Phần 2 có lời:** `[Verse 2]` *(hoặc `[Bridge]`)* → `[Final Chorus]`
    - `[Instrumental Outro]` *(7–10 giây, guitar nylon & piano lắng dần, không lời)*
-3. **Sinh bài hát có giọng hát AI cục bộ** bằng ACE-Step 1.5 (hỗ trợ độ dài linh hoạt `--duration auto`, `--duration 3:18`, hoặc `--duration-range 155-235` và `--structure-preset classic_break`):
-   - **Tạo 1 bài (độ dài tự nhiên theo 5Hz LM hoặc chỉ định `MM:SS`):**
+3. **Sinh bài hát có giọng hát AI cục bộ** bằng ACE-Step 1.5 (mặc định **`--quality studio`**: model `acestep-v15-sft`, 45 bước + ADG + `shift=3.0` + khử rè/xì hậu kỳ FFmpeg; chọn `--quality fast` nếu muốn chạy nhanh với `acestep-v15-turbo` 8 bước):
+   - **Tạo 1 bài (chất lượng Studio sạch giọng, độ dài tự nhiên, tự gấp BPM về dải 72–88 BPM):**
      ```bash
-     python ./scripts/generate_vocal_track.py --profile "<out_dir>/profile.json" --lyrics-file "<out_dir>/<ten_bai>_lyrics.txt" --out-dir "<out_dir>" --name "<ten_bai>" --lang es --vocal-style jose --duration auto --structure-preset classic_break --seed 2026
+     python ./scripts/generate_vocal_track.py --profile "<out_dir>/profile.json" --lyrics-file "<out_dir>/<ten_bai>_lyrics.txt" --out-dir "<out_dir>" --name "<ten_bai>" --lang es --vocal-style jose --quality studio --duration auto --structure-preset classic_break --seed 2026
      ```
    - **Tạo nhiều biến thể cùng lúc (nạp model 1 lần, xoay vòng giọng & độ dài tự nhiên lẻ phút):**
      ```bash

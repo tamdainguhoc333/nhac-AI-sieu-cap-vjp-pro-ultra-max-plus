@@ -19,7 +19,16 @@ if hasattr(sys.stderr, "reconfigure"):
 DEFAULT_ACESTEP_DIR = os.environ.get("ACESTEP_DIR", r"D:\ACE Step")
 DEFAULT_NEGATIVE_PROMPT = (
     "reggaeton, trap, EDM, fast salsa, heavy rock drums, distorted guitar, "
-    "auto-tune, harsh synth, hip-hop, rap"
+    "auto-tune, harsh synth, hip-hop, rap, metallic vocal, robotic voice, "
+    "buzzing, clipping, distortion, harsh sibilance, digital artifacts, "
+    "vocoder, lo-fi static, grainy audio"
+)
+
+DEFAULT_CLEAN_VOCAL_FILTER = (
+    "highpass=f=32,lowpass=f=15800,"
+    "equalizer=f=7200:t=q:w=1.8:g=-2.5,"
+    "equalizer=f=10500:t=q:w=1.5:g=-1.8,"
+    "alimiter=limit=0.92:attack=5:release=50"
 )
 
 VOCAL_ARCHETYPES = {
@@ -183,6 +192,35 @@ def _ensure_acestep_runtime(acestep_dir: str) -> None:
     sys.exit(proc.returncode)
 
 
+def _normalize_vocal_bpm(bpm: float) -> int:
+    """Fold detected BPM into the natural Bolero-Filin vocal range (72-88 BPM)."""
+    if 66.0 <= bpm <= 98.0:
+        return int(round(bpm))
+    if bpm > 98.0:
+        folded = bpm / 1.5
+        while folded > 92.0:
+            folded /= 1.25
+        return max(72, min(88, int(round(folded))))
+    doubled = bpm * 2.0 if bpm * 2.0 <= 94.0 else bpm
+    return max(72, min(86, int(round(doubled))))
+
+
+def _resolve_dit_model(acestep_dir: str, quality: str, dit_model_override: str | None) -> str:
+    """Resolve DiT model folder name, falling back to turbo if SFT is unavailable."""
+    if dit_model_override:
+        candidate = dit_model_override.strip()
+        return candidate
+    if quality == "studio":
+        sft_dir = os.path.join(acestep_dir, "checkpoints", "acestep-v15-sft")
+        if os.path.isdir(sft_dir):
+            return "acestep-v15-sft"
+        print(
+            f"Warning: '{sft_dir}' not found. Falling back to 'acestep-v15-turbo'.",
+            file=sys.stderr,
+        )
+    return "acestep-v15-turbo"
+
+
 def build_style_caption(
     bpm: int,
     key: str,
@@ -214,6 +252,7 @@ def build_style_caption(
         "nylon acoustic guitar arpeggio, requinto guitar fills, warm grand piano",
         "upright bass, soft bongo martillo, subtle maracas, lush orchestral strings",
         vocal_desc,
+        "clean warm studio condenser microphone vocal, organic human breath, smooth de-essed treble, crystal-clear natural voice",
         intensity_desc,
         timbre_desc,
     ]
@@ -279,7 +318,13 @@ def _resolve_job_duration(
 
 def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     """Validate inputs and construct the list of track generation jobs before loading models."""
-    default_bpm = args.bpm if args.bpm is not None else int(round(float(consensus.get("bpm", 78))))
+    raw_consensus_bpm = float(consensus.get("bpm", 78))
+    if args.bpm is not None:
+        default_bpm = args.bpm
+    elif args.keep_raw_bpm:
+        default_bpm = int(round(raw_consensus_bpm))
+    else:
+        default_bpm = _normalize_vocal_bpm(raw_consensus_bpm)
     default_key = args.key if args.key else consensus.get("key", "D")
     default_mode = args.mode if args.mode else consensus.get("mode", "Minor")
     default_intensity = consensus.get("arrangement_intensity", "intimate")
@@ -418,12 +463,11 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     return jobs
 
 
-def _convert_to_mp3_320(src_audio: str, dst_mp3: str) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        src_audio,
+def _convert_to_mp3_320(src_audio: str, dst_mp3: str, clean_vocal: bool = True) -> None:
+    cmd = ["ffmpeg", "-y", "-i", src_audio]
+    if clean_vocal:
+        cmd.extend(["-af", DEFAULT_CLEAN_VOCAL_FILTER])
+    cmd.extend([
         "-codec:a",
         "libmp3lame",
         "-b:a",
@@ -433,7 +477,7 @@ def _convert_to_mp3_320(src_audio: str, dst_mp3: str) -> None:
         "-ac",
         "2",
         dst_mp3,
-    ]
+    ])
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg MP3 conversion failed:\n{proc.stderr}")
@@ -549,8 +593,30 @@ def _build_parser() -> argparse.ArgumentParser:
         default="classic_break",
         help="Arrangement structure cue injected into Style Prompt (default: classic_break)",
     )
+    parser.add_argument(
+        "--quality",
+        choices=["studio", "fast"],
+        default="studio",
+        help="Quality preset: 'studio' uses acestep-v15-sft (45 steps + ADG), 'fast' uses acestep-v15-turbo (8 steps)",
+    )
+    parser.add_argument(
+        "--dit-model",
+        default=None,
+        help="Explicit DiT model checkpoint override (e.g. acestep-v15-sft, acestep-v15-turbo, acestep-v15-base)",
+    )
     parser.add_argument("--seed", type=int, default=2026, help="Base random seed")
-    parser.add_argument("--steps", type=int, default=8, help="Diffusion inference steps (default: 8 for turbo)")
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Diffusion inference steps (default: 45 for non-turbo, 8 for turbo)",
+    )
+    parser.add_argument("--shift", type=float, default=3.0, help="Timestep shift factor to reduce high-frequency buzz (default: 3.0)")
+    parser.add_argument("--guidance-scale", type=float, default=7.0, help="CFG guidance scale for non-turbo models (default: 7.0)")
+    parser.add_argument("--no-adg", action="store_true", help="Disable Adaptive Dual Guidance (ADG) on non-turbo models")
+    parser.add_argument("--infer-method", choices=["ode", "sde"], default="ode", help="Diffusion solver method (default: ode)")
+    parser.add_argument("--no-clean-vocal", action="store_true", help="Disable FFmpeg de-ess/warm mastering filter chain")
+    parser.add_argument("--keep-raw-bpm", action="store_true", help="Keep raw consensus BPM instead of folding to 72-88 BPM")
     parser.add_argument("--ref-audio", default=None, help="Optional reference audio path for timbre guidance")
     parser.add_argument("--ref-strength", type=float, default=0.2, help="Reference audio strength (0.0-1.0)")
     parser.add_argument("--no-thinking", action="store_true", help="Disable 5Hz LM and use pure DiT turbo mode")
@@ -587,11 +653,22 @@ def main() -> None:
     gpu_config = get_gpu_config()
     set_global_gpu_config(gpu_config)
 
-    print(f"Initializing AceStep DiT handler from '{args.acestep_dir}'...")
+    dit_model = _resolve_dit_model(args.acestep_dir, args.quality, args.dit_model)
+    is_turbo = "turbo" in dit_model.lower()
+    steps = int(args.steps) if args.steps is not None else (8 if is_turbo else 45)
+    use_adg = (not is_turbo) and (not args.no_adg)
+    clean_vocal = not args.no_clean_vocal
+    latent_rescale = 0.95
+    normalization_db = -1.5
+
+    print(
+        f"Initializing AceStep DiT handler from '{args.acestep_dir}' "
+        f"(model={dit_model}, quality={args.quality}, steps={steps}, shift={args.shift}, adg={use_adg})..."
+    )
     dit_handler = AceStepHandler()
     dit_status, dit_ok = dit_handler.initialize_service(
         project_root=args.acestep_dir,
-        config_path="acestep-v15-turbo",
+        config_path=dit_model,
         device="cuda",
         use_flash_attention=False,
         compile_model=False,
@@ -657,16 +734,22 @@ def main() -> None:
                 keyscale=keyscale,
                 timesignature="4",
                 duration=target_duration,
-                inference_steps=int(args.steps),
+                inference_steps=steps,
+                shift=float(args.shift),
+                infer_method=args.infer_method,
                 seed=job["seed"],
+                latent_rescale=latent_rescale,
                 enable_normalization=True,
-                normalization_db=-1.0,
+                normalization_db=normalization_db,
                 thinking=use_thinking,
                 use_cot_metas=use_cot_metas,
                 use_cot_caption=False,
                 use_cot_language=False,
                 lm_negative_prompt=job["negative_prompt"],
             )
+            if not is_turbo:
+                kwargs["guidance_scale"] = float(args.guidance_scale)
+                kwargs["use_adg"] = use_adg
             if job["ref_audio"]:
                 kwargs["reference_audio"] = job["ref_audio"]
                 kwargs["audio_cover_strength"] = job["ref_strength"]
@@ -715,7 +798,7 @@ def main() -> None:
 
             raw_audio_path = result.audios[0]["path"]
             out_mp3 = os.path.join(job["out_dir"], f"{job['name']}_vocal.mp3")
-            _convert_to_mp3_320(raw_audio_path, out_mp3)
+            _convert_to_mp3_320(raw_audio_path, out_mp3, clean_vocal=clean_vocal)
             if os.path.exists(raw_audio_path):
                 os.remove(raw_audio_path)
 
@@ -752,7 +835,16 @@ def main() -> None:
             "duration_mode": job["duration_mode"],
             "structure_preset": job["structure_preset"],
             "seed": job["seed"],
-            "steps": int(args.steps),
+            "quality": args.quality,
+            "dit_model": dit_model,
+            "steps": steps,
+            "shift": float(args.shift),
+            "guidance_scale": float(args.guidance_scale) if not is_turbo else None,
+            "use_adg": use_adg,
+            "infer_method": args.infer_method,
+            "latent_rescale": latent_rescale,
+            "normalization_db": normalization_db,
+            "clean_vocal": clean_vocal,
             "thinking_used": thinking_used,
             "reference_audio": job["ref_audio"],
             "caption": job["caption"],

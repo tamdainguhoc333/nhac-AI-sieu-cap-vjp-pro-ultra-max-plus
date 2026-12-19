@@ -1,4 +1,4 @@
-# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.3)
+# Kiến trúc Pipeline MP3-to-Vocal-Track Nội bộ (v2.4)
 
 ## 1. Bộ phân tích âm thanh (`scripts/analyze_mp3.py`)
 - **Giải mã an toàn:** Ưu tiên `librosa.load(sr=22050, mono=True, duration=120s)`; tự động chuyển sang `ffmpeg -> wav` tạm nếu gặp định dạng đặc biệt.
@@ -13,8 +13,13 @@
 - **Độ dài linh hoạt & Bố cục 5 phần (`v2.3`):**
   - `--duration auto` (mặc định) gửi `duration=-1.0` và `use_cot_metas=True` (vẫn khóa sẵn `bpm`, `keyscale`, `timesignature`, `caption`, `vocal_language`) để 5Hz LM tự quyết định thời lượng tự nhiên theo lời nhạc; ngoài ra hỗ trợ `--duration 3:18` / `--duration 198` hoặc `--duration-range 155-235` (tự tránh bội số tròn 30s).
   - `--structure-preset classic_break` (mặc định) chèn chỉ dẫn phối khí: intro ngắn ~5s → hát phần 1 → đoạn nghỉ nhạc cụ (requinto + piano ~15s không lời) → hát phần 2 cao trào → outro nhạc cụ ~8s.
+- **Chế độ Studio khử rè & giọng mượt (`v2.4`):**
+  - `--quality studio` (mặc định): ưu tiên **`acestep-v15-sft`** (45 bước khuếch tán, `use_adg=True`, `guidance_scale=7.0`, `shift=3.0`); tự fallback sang `acestep-v15-turbo` nếu chưa tải SFT.
+  - `--quality fast`: dùng `acestep-v15-turbo` (8 bước, `shift=3.0`).
+  - **Chống clipping / rè giọng:** `latent_rescale=0.95`, `normalization_db=-1.5`, mở rộng Negative Prompt chặn lỗi `metallic vocal, robotic voice, buzzing, clipping, distortion, harsh sibilance, digital artifacts, vocoder`, và tự động gấp BPM đồng thuận về dải hát tự nhiên Bolero-Filin (72–88 BPM, bỏ qua bằng `--keep-raw-bpm`).
+  - **Hậu kỳ sạch giọng FFmpeg:** `highpass=f=32`, `lowpass=f=15800`, giảm nhẹ dải xì 7.2 kHz (`-2.5 dB`) & 10.5 kHz (`-1.8 dB`), và `alimiter=limit=0.92` trước khi xuất MP3 320 kbps (tắt bằng `--no-clean-vocal`).
 - **Mô hình sử dụng:**
-  - DiT: `acestep-v15-turbo` (8 bước khuếch tán, `use_cot_caption=False`, `use_cot_language=False` để giữ nguyên BPM/Key/Language từ hồ sơ Balada–Bolero; `use_cot_metas=True` chỉ bật khi `--duration auto`).
+  - DiT: `acestep-v15-sft` (Studio, 45 bước) hoặc `acestep-v15-turbo` (Fast, 8 bước); `use_cot_caption=False`, `use_cot_language=False` để giữ nguyên BPM/Key/Language từ hồ sơ Balada–Bolero; `use_cot_metas=True` chỉ bật khi `--duration auto`.
   - 5Hz LM: `acestep-5Hz-lm-1.7B` chạy với `backend="pt"` (tránh pre-allocate KV cache của `vllm` trên GPU 8 GB VRAM).
 - **Tối ưu 8 GB VRAM (RTX 3070 Laptop):**
   - Bật `offload_to_cpu=True` và `offload_dit_to_cpu=True` cho DiT và LM, tắt `compile_model` và `flash_attention`.
