@@ -665,7 +665,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shift", type=float, default=3.0, help="Timestep shift factor to reduce high-frequency buzz (default: 3.0)")
     parser.add_argument("--guidance-scale", type=float, default=7.0, help="CFG guidance scale for non-turbo models (default: 7.0)")
     parser.add_argument("--cfg-interval-start", type=float, default=0.0, help="CFG start ratio (default: 0.0)")
-    parser.add_argument("--cfg-interval-end", type=float, default=0.85, help="CFG end ratio to soften treble artifacts (default: 0.85)")
+    parser.add_argument("--cfg-interval-end", type=float, default=1.0, help="CFG end ratio (default: 1.0 for Flow Matching t=1->0)")
     parser.add_argument("--no-adg", action="store_true", help="Disable Adaptive Dual Guidance (ADG) on non-turbo models")
     parser.add_argument(
         "--infer-method",
