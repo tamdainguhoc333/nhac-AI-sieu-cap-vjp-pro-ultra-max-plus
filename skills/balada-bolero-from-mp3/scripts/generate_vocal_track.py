@@ -463,6 +463,57 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     return jobs
 
 
+def _resolve_lm_model(acestep_dir: str, lm_model_arg: str) -> str:
+    """Resolve 5Hz LM model path; 'auto' prefers 4B if present, else 1.7B."""
+    if lm_model_arg and lm_model_arg != "auto":
+        return lm_model_arg.strip()
+    lm_4b = os.path.join(acestep_dir, "checkpoints", "acestep-5Hz-lm-4B")
+    if os.path.isdir(lm_4b):
+        return "acestep-5Hz-lm-4B"
+    return "acestep-5Hz-lm-1.7B"
+
+
+def _polish_vocal_track(
+    input_audio: str,
+    output_mp3: str,
+    demucs_model: str,
+    keep_stems: bool,
+    rvc_model: str | None,
+    rvc_index: str | None,
+    rvc_pitch: int,
+    rvc_index_rate: float,
+    rvc_cli: str | None,
+) -> bool:
+    """Run polish_vocal_stem.py (Demucs + optional RVC v2 + dual-stem mastering)."""
+    polish_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "polish_vocal_stem.py")
+    if not os.path.exists(polish_script):
+        return False
+
+    cmd = [
+        sys.executable,
+        polish_script,
+        "--input",
+        input_audio,
+        "--output",
+        output_mp3,
+        "--demucs-model",
+        demucs_model,
+        "--device",
+        "auto",
+    ]
+    if keep_stems:
+        cmd.append("--keep-stems")
+    if rvc_model:
+        cmd.extend(["--rvc-model", rvc_model, "--rvc-pitch", str(rvc_pitch), "--rvc-index-rate", str(rvc_index_rate)])
+        if rvc_index:
+            cmd.extend(["--rvc-index", rvc_index])
+        if rvc_cli:
+            cmd.extend(["--rvc-cli", rvc_cli])
+
+    proc = subprocess.run(cmd)
+    return proc.returncode == 0 and os.path.exists(output_mp3)
+
+
 def _convert_to_mp3_320(src_audio: str, dst_mp3: str, clean_vocal: bool = True) -> None:
     cmd = ["ffmpeg", "-y", "-i", src_audio]
     if clean_vocal:
@@ -609,13 +660,33 @@ def _build_parser() -> argparse.ArgumentParser:
         "--steps",
         type=int,
         default=None,
-        help="Diffusion inference steps (default: 45 for non-turbo, 8 for turbo)",
+        help="Diffusion inference steps (default: 60 for non-turbo, 8 for turbo)",
     )
     parser.add_argument("--shift", type=float, default=3.0, help="Timestep shift factor to reduce high-frequency buzz (default: 3.0)")
     parser.add_argument("--guidance-scale", type=float, default=7.0, help="CFG guidance scale for non-turbo models (default: 7.0)")
+    parser.add_argument("--cfg-interval-start", type=float, default=0.0, help="CFG start ratio (default: 0.0)")
+    parser.add_argument("--cfg-interval-end", type=float, default=0.85, help="CFG end ratio to soften treble artifacts (default: 0.85)")
     parser.add_argument("--no-adg", action="store_true", help="Disable Adaptive Dual Guidance (ADG) on non-turbo models")
-    parser.add_argument("--infer-method", choices=["ode", "sde"], default="ode", help="Diffusion solver method (default: ode)")
+    parser.add_argument(
+        "--infer-method",
+        choices=["ode", "sde"],
+        default=None,
+        help="Diffusion solver method (default: sde for non-turbo, ode for turbo)",
+    )
+    parser.add_argument(
+        "--lm-model",
+        default="auto",
+        help="5Hz LM checkpoint: 'auto' (prefers 4B if installed, else 1.7B), 'acestep-5Hz-lm-4B', 'acestep-5Hz-lm-1.7B', or 'acestep-5Hz-lm-0.6B'",
+    )
     parser.add_argument("--no-clean-vocal", action="store_true", help="Disable FFmpeg de-ess/warm mastering filter chain")
+    parser.add_argument("--no-vocal-polish", action="store_true", help="Disable Demucs vocal stem mastering in studio mode")
+    parser.add_argument("--keep-stems", action="store_true", help="Save separated vocals and instrumental WAV stems")
+    parser.add_argument("--demucs-model", default="htdemucs", help="Demucs model for vocal separation (default: htdemucs)")
+    parser.add_argument("--rvc-model", default=None, help="Optional RVC v2 .pth voice model (skipped automatically for duet/trio)")
+    parser.add_argument("--rvc-index", default=None, help="Optional RVC v2 .index file path")
+    parser.add_argument("--rvc-pitch", type=int, default=0, help="RVC pitch shift in semitones (default: 0)")
+    parser.add_argument("--rvc-index-rate", type=float, default=0.5, help="RVC index retrieval rate (default: 0.5)")
+    parser.add_argument("--rvc-cli", default=None, help="Optional external RVC CLI template")
     parser.add_argument("--keep-raw-bpm", action="store_true", help="Keep raw consensus BPM instead of folding to 72-88 BPM")
     parser.add_argument("--ref-audio", default=None, help="Optional reference audio path for timbre guidance")
     parser.add_argument("--ref-strength", type=float, default=0.2, help="Reference audio strength (0.0-1.0)")
@@ -655,15 +726,19 @@ def main() -> None:
 
     dit_model = _resolve_dit_model(args.acestep_dir, args.quality, args.dit_model)
     is_turbo = "turbo" in dit_model.lower()
-    steps = int(args.steps) if args.steps is not None else (8 if is_turbo else 45)
+    steps = int(args.steps) if args.steps is not None else (8 if is_turbo else 60)
+    infer_method = args.infer_method if args.infer_method else ("ode" if is_turbo else "sde")
     use_adg = (not is_turbo) and (not args.no_adg)
     clean_vocal = not args.no_clean_vocal
+    use_vocal_polish = (args.quality == "studio") and (not args.no_vocal_polish)
     latent_rescale = 0.95
     normalization_db = -1.5
+    selected_lm_model = _resolve_lm_model(args.acestep_dir, args.lm_model)
 
     print(
         f"Initializing AceStep DiT handler from '{args.acestep_dir}' "
-        f"(model={dit_model}, quality={args.quality}, steps={steps}, shift={args.shift}, adg={use_adg})..."
+        f"(model={dit_model}, quality={args.quality}, steps={steps}, solver={infer_method}, "
+        f"shift={args.shift}, adg={use_adg}, lm={selected_lm_model}, vocal_polish={use_vocal_polish})..."
     )
     dit_handler = AceStepHandler()
     dit_status, dit_ok = dit_handler.initialize_service(
@@ -679,14 +754,12 @@ def main() -> None:
         raise RuntimeError(f"DiT initialization failed: {dit_status}")
     print(f"DiT ready: {dit_status}")
 
-    llm_handler = LLMHandler()
-    lm_ready = False
-    if not args.no_thinking:
+    def _init_lm(lm_model_name: str) -> bool:
         try:
-            print(f"Initializing 5Hz LM (backend={args.lm_backend}, offload_to_cpu=True)...")
+            print(f"Initializing 5Hz LM ({lm_model_name}, backend={args.lm_backend}, offload_to_cpu=True)...")
             lm_status, lm_ok = llm_handler.initialize(
                 checkpoint_dir=os.path.join(args.acestep_dir, "checkpoints"),
-                lm_model_path="acestep-5Hz-lm-1.7B",
+                lm_model_path=lm_model_name,
                 backend=args.lm_backend,
                 device="cuda",
                 offload_to_cpu=True,
@@ -694,14 +767,27 @@ def main() -> None:
             )
             if not lm_ok:
                 raise RuntimeError(f"LM initialization failed: {lm_status}")
-            print(f"LM ready: {lm_status}")
-            lm_ready = True
+            print(f"LM ready ({lm_model_name}): {lm_status}")
+            return True
         except Exception as exc:
-            print(
-                f"Warning: 5Hz LM initialization failed ({exc}). Using pure DiT turbo mode...",
-                file=sys.stderr,
-            )
+            print(f"Warning: 5Hz LM ({lm_model_name}) initialization failed ({exc}).", file=sys.stderr)
             torch.cuda.empty_cache()
+            return False
+
+    llm_handler = LLMHandler()
+    lm_ready = False
+    active_lm_model = None
+    if not args.no_thinking:
+        if _init_lm(selected_lm_model):
+            lm_ready = True
+            active_lm_model = selected_lm_model
+        elif selected_lm_model != "acestep-5Hz-lm-1.7B":
+            print("Falling back to acestep-5Hz-lm-1.7B...", file=sys.stderr)
+            if _init_lm("acestep-5Hz-lm-1.7B"):
+                lm_ready = True
+                active_lm_model = "acestep-5Hz-lm-1.7B"
+        if not lm_ready:
+            print("Warning: No 5Hz LM available. Using pure DiT mode...", file=sys.stderr)
 
     batch_results = []
     for idx, job in enumerate(jobs):
@@ -736,7 +822,7 @@ def main() -> None:
                 duration=target_duration,
                 inference_steps=steps,
                 shift=float(args.shift),
-                infer_method=args.infer_method,
+                infer_method=infer_method,
                 seed=job["seed"],
                 latent_rescale=latent_rescale,
                 enable_normalization=True,
@@ -750,6 +836,8 @@ def main() -> None:
             if not is_turbo:
                 kwargs["guidance_scale"] = float(args.guidance_scale)
                 kwargs["use_adg"] = use_adg
+                kwargs["cfg_interval_start"] = float(args.cfg_interval_start)
+                kwargs["cfg_interval_end"] = float(args.cfg_interval_end)
             if job["ref_audio"]:
                 kwargs["reference_audio"] = job["ref_audio"]
                 kwargs["audio_cover_strength"] = job["ref_strength"]
@@ -798,7 +886,33 @@ def main() -> None:
 
             raw_audio_path = result.audios[0]["path"]
             out_mp3 = os.path.join(job["out_dir"], f"{job['name']}_vocal.mp3")
-            _convert_to_mp3_320(raw_audio_path, out_mp3, clean_vocal=clean_vocal)
+            torch.cuda.empty_cache()
+
+            vocal_polish_used = False
+            rvc_applied_model = None
+            if use_vocal_polish:
+                rvc_for_job = (
+                    args.rvc_model
+                    if args.rvc_model and job["vocal_style"] not in {"duet_mf", "trio_male"}
+                    else None
+                )
+                vocal_polish_used = _polish_vocal_track(
+                    input_audio=raw_audio_path,
+                    output_mp3=out_mp3,
+                    demucs_model=args.demucs_model,
+                    keep_stems=args.keep_stems,
+                    rvc_model=rvc_for_job,
+                    rvc_index=args.rvc_index,
+                    rvc_pitch=args.rvc_pitch,
+                    rvc_index_rate=args.rvc_index_rate,
+                    rvc_cli=args.rvc_cli,
+                )
+                if vocal_polish_used:
+                    rvc_applied_model = rvc_for_job
+                else:
+                    print("Warning: Demucs vocal polish unavailable; falling back to single-pass FFmpeg mastering.", file=sys.stderr)
+            if not vocal_polish_used:
+                _convert_to_mp3_320(raw_audio_path, out_mp3, clean_vocal=clean_vocal)
             if os.path.exists(raw_audio_path):
                 os.remove(raw_audio_path)
 
@@ -837,14 +951,19 @@ def main() -> None:
             "seed": job["seed"],
             "quality": args.quality,
             "dit_model": dit_model,
+            "lm_model": active_lm_model,
             "steps": steps,
             "shift": float(args.shift),
             "guidance_scale": float(args.guidance_scale) if not is_turbo else None,
+            "cfg_interval_start": float(args.cfg_interval_start) if not is_turbo else None,
+            "cfg_interval_end": float(args.cfg_interval_end) if not is_turbo else None,
             "use_adg": use_adg,
-            "infer_method": args.infer_method,
+            "infer_method": infer_method,
             "latent_rescale": latent_rescale,
             "normalization_db": normalization_db,
             "clean_vocal": clean_vocal,
+            "vocal_polish_used": vocal_polish_used,
+            "rvc_model": rvc_applied_model,
             "thinking_used": thinking_used,
             "reference_audio": job["ref_audio"],
             "caption": job["caption"],
