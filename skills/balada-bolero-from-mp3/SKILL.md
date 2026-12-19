@@ -8,7 +8,7 @@ description: >-
   chế độ batch, MIDI đa track (`.mid`) và bản đồ hợp âm (`_blueprint.md`).
 ---
 
-# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.5)
+# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.5.1)
 
 ## Mục tiêu
 Nhận 1 hoặc nhiều tệp `.mp3` mẫu từ người dùng, trích xuất đặc trưng phong cách bằng `librosa`, tự động sáng tác lời mới hoàn toàn theo chuẩn `balada-bolero-lyric-structure` & `balada-bolero-vocal-direction`, và sinh trực tiếp **1 hoặc nhiều bản nhạc mới có giọng hát AI** (nạp model 1 lần cho chế độ batch) bằng **ACE-Step 1.5** cục bộ (`D:\ACE Step`):
@@ -51,7 +51,7 @@ python ./scripts/generate_vocal_track.py --list-vocals
    - **Nhạc dạo nghỉ ngắt hơi (12–20 giây):** `[Instrumental Break]` + `[Requinto Guitar Solo]` *(không lời)*
    - **Phần 2 có lời:** `[Verse 2]` *(hoặc `[Bridge]`)* → `[Final Chorus]`
    - `[Instrumental Outro]` *(7–10 giây, guitar nylon & piano lắng dần, không lời)*
-3. **Sinh bài hát có giọng hát AI cục bộ** bằng ACE-Step 1.5 (mặc định **`--quality studio`**: **`acestep-5Hz-lm-4B`** tự fallback `1.7B` + **`acestep-v15-sft` 60 bước, solver `sde`, `cfg_interval_end=0.85`, ADG, `shift=3.0`** + tách/master riêng giọng bằng **Demucs `htdemucs`** + cổng **RVC v2** tùy chọn qua `--rvc-model`):
+3. **Sinh bài hát có giọng hát AI cục bộ** bằng ACE-Step 1.5 (mặc định **`--quality studio`**: **`acestep-5Hz-lm-1.7B`** trên GPU <=10 GB hoặc `4B` trên GPU >=12 GB, ghi đè qua `--lm-model` + **`acestep-v15-sft` 60 bước, solver `ode`, `cfg_interval_end=0.85`, ADG, `shift=3.0`** + tách/master riêng giọng bằng **Demucs `htdemucs`** + cổng **RVC v2** tùy chọn qua `--rvc-model`):
    - **Tạo 1 bài (full 4 bước tối ưu chất giọng, độ dài tự nhiên, tự gấp BPM về dải 72–88 BPM):**
      ```bash
      python ./scripts/generate_vocal_track.py --profile "<out_dir>/profile.json" --lyrics-file "<out_dir>/<ten_bai>_lyrics.txt" --out-dir "<out_dir>" --name "<ten_bai>" --lang es --vocal-style jose --quality studio --duration auto --structure-preset classic_break --seed 2026

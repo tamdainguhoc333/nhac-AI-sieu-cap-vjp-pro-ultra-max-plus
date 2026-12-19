@@ -463,12 +463,12 @@ def _build_jobs(args: argparse.Namespace, consensus: dict) -> list[dict]:
     return jobs
 
 
-def _resolve_lm_model(acestep_dir: str, lm_model_arg: str) -> str:
-    """Resolve 5Hz LM model path; 'auto' prefers 4B if present, else 1.7B."""
+def _resolve_lm_model(acestep_dir: str, lm_model_arg: str, vram_gb: float = 0.0) -> str:
+    """Resolve 5Hz LM model path; 'auto' picks 4B only on >=11 GB VRAM GPUs, else 1.7B."""
     if lm_model_arg and lm_model_arg != "auto":
         return lm_model_arg.strip()
     lm_4b = os.path.join(acestep_dir, "checkpoints", "acestep-5Hz-lm-4B")
-    if os.path.isdir(lm_4b):
+    if os.path.isdir(lm_4b) and vram_gb >= 11.0:
         return "acestep-5Hz-lm-4B"
     return "acestep-5Hz-lm-1.7B"
 
@@ -670,13 +670,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--infer-method",
         choices=["ode", "sde"],
-        default=None,
-        help="Diffusion solver method (default: sde for non-turbo, ode for turbo)",
+        default="ode",
+        help="Diffusion solver method (default: ode; sde auto-resets shift=1.0 due to upstream ACE-Step timestep bug)",
     )
     parser.add_argument(
         "--lm-model",
         default="auto",
-        help="5Hz LM checkpoint: 'auto' (prefers 4B if installed, else 1.7B), 'acestep-5Hz-lm-4B', 'acestep-5Hz-lm-1.7B', or 'acestep-5Hz-lm-0.6B'",
+        help="5Hz LM checkpoint: 'auto' (4B on >=11GB VRAM, 1.7B otherwise), 'acestep-5Hz-lm-4B', 'acestep-5Hz-lm-1.7B', or 'acestep-5Hz-lm-0.6B'",
     )
     parser.add_argument("--no-clean-vocal", action="store_true", help="Disable FFmpeg de-ess/warm mastering filter chain")
     parser.add_argument("--no-vocal-polish", action="store_true", help="Disable Demucs vocal stem mastering in studio mode")
@@ -727,18 +727,27 @@ def main() -> None:
     dit_model = _resolve_dit_model(args.acestep_dir, args.quality, args.dit_model)
     is_turbo = "turbo" in dit_model.lower()
     steps = int(args.steps) if args.steps is not None else (8 if is_turbo else 60)
-    infer_method = args.infer_method if args.infer_method else ("ode" if is_turbo else "sde")
+    infer_method = args.infer_method or "ode"
+    effective_shift = float(args.shift)
+    if infer_method == "sde" and effective_shift != 1.0:
+        print(
+            f"Warning: ACE-Step's SDE solver uses unshifted next_timestep; overriding shift {effective_shift} -> 1.0 "
+            "to prevent static/noise artifacts. Use '--infer-method ode' for shift=3.0.",
+            file=sys.stderr,
+        )
+        effective_shift = 1.0
     use_adg = (not is_turbo) and (not args.no_adg)
     clean_vocal = not args.no_clean_vocal
     use_vocal_polish = (args.quality == "studio") and (not args.no_vocal_polish)
     latent_rescale = 0.95
     normalization_db = -1.5
-    selected_lm_model = _resolve_lm_model(args.acestep_dir, args.lm_model)
+    vram_gb = float(getattr(gpu_config, "gpu_memory_gb", 0.0) or 0.0)
+    selected_lm_model = _resolve_lm_model(args.acestep_dir, args.lm_model, vram_gb=vram_gb)
 
     print(
         f"Initializing AceStep DiT handler from '{args.acestep_dir}' "
         f"(model={dit_model}, quality={args.quality}, steps={steps}, solver={infer_method}, "
-        f"shift={args.shift}, adg={use_adg}, lm={selected_lm_model}, vocal_polish={use_vocal_polish})..."
+        f"shift={effective_shift}, adg={use_adg}, lm={selected_lm_model}, vram={vram_gb:.1f}GB, vocal_polish={use_vocal_polish})..."
     )
     dit_handler = AceStepHandler()
     dit_status, dit_ok = dit_handler.initialize_service(
@@ -821,7 +830,7 @@ def main() -> None:
                 timesignature="4",
                 duration=target_duration,
                 inference_steps=steps,
-                shift=float(args.shift),
+                shift=effective_shift,
                 infer_method=infer_method,
                 seed=job["seed"],
                 latent_rescale=latent_rescale,
@@ -953,7 +962,7 @@ def main() -> None:
             "dit_model": dit_model,
             "lm_model": active_lm_model,
             "steps": steps,
-            "shift": float(args.shift),
+            "shift": effective_shift,
             "guidance_scale": float(args.guidance_scale) if not is_turbo else None,
             "cfg_interval_start": float(args.cfg_interval_start) if not is_turbo else None,
             "cfg_interval_end": float(args.cfg_interval_end) if not is_turbo else None,
