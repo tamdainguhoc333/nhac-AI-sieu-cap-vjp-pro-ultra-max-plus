@@ -12,9 +12,10 @@ Hệ thống **7 Skill Antigravity** chuyên sâu để sáng tác và sinh tr�
   4. `balada-bolero-rhythm-section`: Khóa groove `4/4` ở `72–86 BPM` (Bass Bolero, Bongó *Martillo*, Maracas, Cross-stick).
   5. `balada-bolero-vocal-direction`: Chỉ đạo kỹ thuật thanh nhạc & diễn cảm.
   6. `balada-bolero-ai-prompt-qa`: Đóng gói Style/Exclude Prompt & kiểm duyệt QA 5 tiêu chí.
-- **Tầng 2 — `balada-bolero-from-mp3` (v2.1):**
+- **Tầng 2 — `balada-bolero-from-mp3` (v2.7):**
   - `analyze_mp3.py`: Trích xuất BPM, Key/Mode, động học, âm sắc từ 1 hoặc nhiều file MP3 thành `profile.json` (không sao chép giai điệu cũ).
-  - `generate_vocal_track.py`: Sinh trực tiếp bài hát mới **có giọng hát AI** (mặc định tiếng Tây Ban Nha `es`, hỗ trợ đa ngôn ngữ) bằng **ACE-Step 1.5** cục bộ (tối ưu 8 GB VRAM với `offload_to_cpu=True` và tự fallback).
+  - `generate_vocal_track.py`: Sinh trực tiếp bài hát mới **có giọng hát AI** (mặc định tiếng Tây Ban Nha `es`, hỗ trợ đa ngôn ngữ) bằng **ACE-Step 1.5** cục bộ hoặc từ xa qua **Google Colab L4/T4 API** (`--api-url`, `--api-token`).
+  - **Chế độ Google Colab L4/T4 API (v2.7):** Mở `skills/balada-bolero-from-mp3/colab/balada_bolero_colab_l4.ipynb` trên Colab (chọn **L4 GPU** hoặc **T4 GPU**), chạy 4 ô để nhận `API URL` và `API TOKEN` rồi nối về máy Windows (tự chọn `4B` trên L4 ≥ 20 GB / `1.7B` trên T4 < 20 GB; hậu kỳ Demucs, RVC, `faster-whisper`, FFmpeg vẫn chạy cục bộ). Xem hướng dẫn trực quan tại `docs/Huong_Dan_Balada_Bolero_Colab_L4.docx`.
   - **10 Preset giọng Nam / Nữ / Song ca:** `solis`, `jose`, `luismiguel`, `bohemio`, `female_warm`, `female_dramatic`, `female_intimate` (`modern`), `duet_mf`, `trio_male`.
   - **Chế độ Batch nạp model 1 lần:** Hỗ trợ `--count` + `--rotate-vocals` và `--batch-manifest <manifest.json>`, tự xuất `batch_summary.json`.
   - `compose_and_render.py`: Xuất thêm Standard MIDI Type 1 (`.mid`) và `_blueprint.md` cho DAW.

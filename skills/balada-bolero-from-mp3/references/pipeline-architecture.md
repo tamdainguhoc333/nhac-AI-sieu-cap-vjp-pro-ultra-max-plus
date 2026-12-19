@@ -33,3 +33,9 @@
 - **Cấu trúc 52 ô nhịp (`4/4`):** `Intro (4)` → `Verse 1 (8)` → `Verse 2 (8)` → `Pre-Chorus (4)` → `Chorus (8)` → `Requinto Interlude (8)` → `Final Chorus (8)` → `Outro (4)`.
 - **Hệ thống 6 Track (Standard MIDI Type 1, TPQN = 480):** `Nylon Guitar`, `Requinto Lead`, `Grand Piano`, `Upright Bass`, `Lush Strings`, `Bolero Percussion & Drums`.
 - **Bộ tổng hợp DSP nội bộ:** Dùng `scipy.signal.lfilter` (Karplus-Strong + hài âm + reverb) khi cần bản phối không lời tham chiếu trên DAW.
+
+## 4. Colab L4 Remote API (v2.7)
+- **`scripts/colab_api_server.py`** (FastAPI): nạp `AceStepHandler` + `LLMHandler` một lần; VRAM ≥ 20 GB (L4) → `offload_to_cpu=False`, ngược lại tự bật offload. Hàng đợi job tuần tự bằng `threading.Lock`: `GET /health`, `POST /jobs` (202), `GET /jobs/{id}`, `GET /jobs/{id}/audio` (WAV), `DELETE /jobs/{id}`. Bearer token tùy chọn; `--mock` cho test không GPU.
+- **Client (`generate_vocal_track.py --api-url`)**: bỏ qua torch/acestep cục bộ, gửi tham số sinh nhạc, poll mỗi 3 s, tải WAV rồi chạy `_finalize_track` dùng chung với chế độ cục bộ (Demucs `htdemucs` + RVC tùy chọn → MP3 320k → `.srt/.lrc` → `_vocal_meta.json` có `backend: remote_api`).
+- Demucs tự dùng Python có `demucs` (hiện tại hoặc `D:\ACE Step\python_embeded`).
+- Tunnel: Cloudflare Quick Tunnel (`cloudflared`) trong ô 4 của notebook; token sinh ngẫu nhiên mỗi phiên.

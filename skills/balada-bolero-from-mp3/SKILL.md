@@ -1,4 +1,4 @@
----
+﻿---
 name: balada-bolero-from-mp3
 description: >-
   Phân tích 1 hoặc nhiều file MP3 tham chiếu (tempo, giọng, sắc thái, âm sắc) ngay
@@ -8,7 +8,7 @@ description: >-
   chế độ batch, MIDI đa track (`.mid`) và bản đồ hợp âm (`_blueprint.md`).
 ---
 
-# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.6)
+# Balada-Bolero Local MP3-to-Vocal-Track Generator (v2.7)
 
 ## Mục tiêu
 Nhận 1 hoặc nhiều tệp `.mp3` mẫu từ người dùng, trích xuất đặc trưng phong cách bằng `librosa`, tự động sáng tác lời mới hoàn toàn theo chuẩn `balada-bolero-lyric-structure` & `balada-bolero-vocal-direction`, và sinh trực tiếp **1 hoặc nhiều bản nhạc mới có giọng hát AI** (nạp model 1 lần cho chế độ batch) bằng **ACE-Step 1.5** cục bộ (`D:\ACE Step`):
@@ -40,7 +40,7 @@ Xem nhanh toàn bộ danh sách trên CLI:
 python ./scripts/generate_vocal_track.py --list-vocals
 ```
 
-## Quy trình thực hiện (v2.6)
+## Quy trình thực hiện (v2.7)
 1. **Phân tích các file MP3 mẫu** để tạo tệp hồ sơ phong cách `profile.json`:
    ```bash
    python ./scripts/analyze_mp3.py --inputs "<file1.mp3>" "<file2.mp3>" --out "<out_dir>/profile.json"
@@ -83,3 +83,13 @@ python ./scripts/generate_vocal_track.py --list-vocals
 - [ ] File `<ten_bai>_vocal.mp3` tồn tại, dung lượng > 2 MB, stereo 44.1 kHz / 320 kbps, có giọng hát AI đúng ngôn ngữ (`es` mặc định) và đúng chất Balada–Bolero.
 - [ ] File `<ten_bai>_vocal_meta.json` (và `batch_summary.json` nếu chạy nhiều bài) ghi nhận đầy đủ `caption`, `lyrics`, `bpm`, `keyscale`, `time_costs`.
 - [ ] Không có từ khóa bị cấm (`reggaeton`, `trap`, `EDM`, `fast salsa`, `auto-tune`).
+
+## Chế độ Colab L4 API (v2.7)
+Sinh nhạc ACE-Step chạy trên Google Colab L4 (24 GB, không offload, sft + LM 4B); Demucs / RVC / Whisper / MP3 320k vẫn chạy cục bộ.
+1. Mở `colab/balada_bolero_colab_l4.ipynb` trên Colab, chọn runtime **L4 GPU**, chạy 4 ô. Ô 4 in ra `API URL` và `API TOKEN`.
+2. Trên máy Windows, thêm `--api-url` / `--api-token` (hoặc biến môi trường `ACESTEP_API_URL` / `ACESTEP_API_TOKEN`) vào mọi lệnh `generate_vocal_track.py`:
+   ```bash
+   python ./scripts/generate_vocal_track.py --api-url "https://xxx.trycloudflare.com" --api-token "<token>" --profile "<out_dir>/profile.json" --lyrics-file "<out_dir>/<ten_bai>_lyrics.txt" --out-dir "<out_dir>" --name "<ten_bai>" --lang es --vocal-style jose
+   ```
+   Hỗ trợ `--count`, `--batch-manifest`, `--ref-audio`, `--api-timeout` (mặc định 1200 s). Bỏ `--api-url` để quay về GPU cục bộ.
+3. API là hàng đợi bất đồng bộ (`POST /jobs` → poll `GET /jobs/{id}` → tải `/audio`) để không bị Cloudflare cắt ở 100 s. Server tự test không GPU: `python scripts/colab_api_server.py --mock --port 18765 --api-token secret`.

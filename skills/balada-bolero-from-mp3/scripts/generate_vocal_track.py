@@ -1,6 +1,7 @@
 """Generate Balada Romantica x Bolero-Filin vocal tracks via local ACE-Step 1.5."""
 
 import argparse
+import base64
 import json
 import os
 import random
@@ -8,6 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -479,6 +483,18 @@ def _resolve_lm_model(acestep_dir: str, lm_model_arg: str, num_jobs: int = 1) ->
     return "acestep-5Hz-lm-1.7B"
 
 
+def _find_demucs_python(acestep_dir: str) -> str:
+    """Return a Python interpreter that can import demucs (current, else ACE-Step embedded)."""
+    try:
+        import demucs  # noqa: F401
+
+        return sys.executable
+    except ImportError:
+        pass
+    embedded_py = os.path.join(acestep_dir, "python_embeded", "python.exe")
+    return embedded_py if os.path.exists(embedded_py) else sys.executable
+
+
 def _polish_vocal_track(
     input_audio: str,
     output_mp3: str,
@@ -489,6 +505,7 @@ def _polish_vocal_track(
     rvc_pitch: int,
     rvc_index_rate: float,
     rvc_cli: str | None,
+    acestep_dir: str = DEFAULT_ACESTEP_DIR,
 ) -> bool:
     """Run polish_vocal_stem.py (Demucs + optional RVC v2 + dual-stem mastering)."""
     polish_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "polish_vocal_stem.py")
@@ -496,7 +513,7 @@ def _polish_vocal_track(
         return False
 
     cmd = [
-        sys.executable,
+        _find_demucs_python(acestep_dir),
         polish_script,
         "--input",
         input_audio,
@@ -603,6 +620,256 @@ def _export_synced_subtitles(
             os.remove(tmp_lyrics)
 
 
+def _finalize_track(
+    args: argparse.Namespace,
+    job: dict,
+    raw_audio_path: str,
+    consensus: dict,
+    use_vocal_polish: bool,
+    clean_vocal: bool,
+    thinking_used: bool,
+    time_costs: dict,
+    meta_extra: dict,
+) -> dict:
+    """Shared post-processing: Demucs/RVC polish -> MP3 320k -> .srt/.lrc -> meta JSON. Returns batch entry."""
+    out_mp3 = os.path.join(job["out_dir"], f"{job['name']}_vocal.mp3")
+    vocal_polish_used = False
+    rvc_applied_model = None
+    if use_vocal_polish:
+        rvc_for_job = (
+            args.rvc_model if args.rvc_model and job["vocal_style"] not in {"duet_mf", "trio_male"} else None
+        )
+        vocal_polish_used = _polish_vocal_track(
+            input_audio=raw_audio_path,
+            output_mp3=out_mp3,
+            demucs_model=args.demucs_model,
+            keep_stems=args.keep_stems,
+            rvc_model=rvc_for_job,
+            rvc_index=args.rvc_index,
+            rvc_pitch=args.rvc_pitch,
+            rvc_index_rate=args.rvc_index_rate,
+            rvc_cli=args.rvc_cli,
+            acestep_dir=args.acestep_dir,
+        )
+        if vocal_polish_used:
+            rvc_applied_model = rvc_for_job
+        else:
+            print("Warning: Demucs vocal polish unavailable; falling back to single-pass FFmpeg mastering.", file=sys.stderr)
+    if not vocal_polish_used:
+        _convert_to_mp3_320(raw_audio_path, out_mp3, clean_vocal=clean_vocal)
+    if os.path.exists(raw_audio_path):
+        os.remove(raw_audio_path)
+
+    srt_path, lrc_path = None, None
+    if not args.no_export_lyrics:
+        try:
+            print(f"Exporting synced .srt / .lrc lyrics ({args.whisper_model})...")
+            srt_path, lrc_path = _export_synced_subtitles(
+                acestep_dir=args.acestep_dir,
+                audio_mp3=out_mp3,
+                lyrics_text=job["lyrics"],
+                out_dir=job["out_dir"],
+                name=job["name"],
+                lang=job["lang"],
+                whisper_model=args.whisper_model,
+            )
+        except Exception as exc:
+            print(f"Warning: Failed to export synced subtitles ({exc})", file=sys.stderr)
+
+    keyscale = f"{job['key']} {job['mode']}"
+    meta_path = os.path.join(job["out_dir"], f"{job['name']}_vocal_meta.json")
+    meta = {
+        "name": job["name"],
+        "output_mp3": out_mp3,
+        "srt_path": srt_path,
+        "lrc_path": lrc_path,
+        "vocal_language": job["lang"],
+        "vocal_style": job["vocal_style"],
+        "bpm": job["bpm"],
+        "keyscale": keyscale,
+        "timesignature": "4/4",
+        "duration_requested_sec": job["duration"],
+        "duration_mode": job["duration_mode"],
+        "structure_preset": job["structure_preset"],
+        "seed": job["seed"],
+        "clean_vocal": clean_vocal,
+        "vocal_polish_used": vocal_polish_used,
+        "rvc_model": rvc_applied_model,
+        "thinking_used": thinking_used,
+        "reference_audio": job["ref_audio"],
+        "caption": job["caption"],
+        "negative_prompt": job["negative_prompt"],
+        "lyrics": job["lyrics"],
+        "profile_consensus": consensus,
+        "time_costs": time_costs,
+        **meta_extra,
+    }
+    Path(meta_path).write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Saved vocal MP3: {out_mp3}")
+    if srt_path:
+        print(f"Saved SRT      : {srt_path}")
+    if lrc_path:
+        print(f"Saved LRC      : {lrc_path}")
+    print(f"Saved metadata : {meta_path}")
+    return {
+        "name": job["name"],
+        "vocal_style": job["vocal_style"],
+        "lang": job["lang"],
+        "seed": job["seed"],
+        "output_mp3": out_mp3,
+        "srt_path": srt_path,
+        "lrc_path": lrc_path,
+        "meta_path": meta_path,
+        "time_costs": time_costs,
+    }
+
+
+def _write_batch_summary(args: argparse.Namespace, jobs: list[dict], batch_results: list[dict]) -> None:
+    if len(jobs) <= 1:
+        return
+    summary_dir = os.path.abspath(args.out_dir) if args.out_dir else jobs[0]["out_dir"]
+    os.makedirs(summary_dir, exist_ok=True)
+    summary_path = os.path.join(summary_dir, "batch_summary.json")
+    Path(summary_path).write_text(
+        json.dumps({"total_tracks": len(batch_results), "tracks": batch_results}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(f"\nBatch complete! Summary saved to: {summary_path}")
+
+
+# --------------------------------------------------------------------------- remote (Colab) API client
+API_USER_AGENT = "BaladaBoleroClient/2.7"
+
+
+def _api_open(url: str, method: str, token: str | None, payload: dict | None, timeout: float):
+    headers = {"User-Agent": API_USER_AGENT, "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:300]
+        if exc.code == 401:
+            raise RuntimeError("API returned 401 Unauthorized: check --api-token / ACESTEP_API_TOKEN.") from exc
+        raise RuntimeError(f"API {method} {url} failed: HTTP {exc.code} {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Cannot reach API at {url}: {exc.reason}") from exc
+
+
+def _api_request_json(url: str, method: str = "GET", payload: dict | None = None, token: str | None = None, timeout: float = 60) -> dict:
+    with _api_open(url, method, token, payload, timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _api_download_file(url: str, dst_path: str, token: str | None = None, timeout: float = 300) -> None:
+    with _api_open(url, "GET", token, None, timeout) as resp, open(dst_path, "wb") as f:
+        shutil.copyfileobj(resp, f, length=1024 * 1024)
+
+
+def _run_remote_generation(args: argparse.Namespace, jobs: list[dict], consensus: dict) -> None:
+    base = args.api_url.rstrip("/")
+    token = args.api_token
+    health = _api_request_json(f"{base}/health", token=None, timeout=30)
+    print(
+        f"Remote API OK: gpu={health.get('gpu')} vram={health.get('vram_gb')}GB "
+        f"dit={health.get('dit_model')} lm={health.get('lm_model')} busy={health.get('busy')}"
+    )
+    if health.get("auth_required") and not token:
+        raise RuntimeError("Server requires a token: pass --api-token or set ACESTEP_API_TOKEN.")
+
+    dit_req = args.dit_model or ("acestep-v15-turbo" if args.quality == "fast" else None)
+    lm_req = None if args.lm_model.strip().lower() == "auto" else _resolve_lm_model(args.acestep_dir, args.lm_model)
+    use_vocal_polish = (args.quality == "studio") and (not args.no_vocal_polish)
+    clean_vocal = not args.no_clean_vocal
+    infer_method = args.infer_method or "ode"
+    shift = 1.0 if (infer_method == "sde" and args.shift != 1.0) else float(args.shift)
+
+    batch_results = []
+    for idx, job in enumerate(jobs):
+        print(f"\n=== [{idx + 1}/{len(jobs)}] Remote '{job['name']}' ({job['vocal_style']}, seed={job['seed']}) ===")
+        os.makedirs(job["out_dir"], exist_ok=True)
+        payload = {
+            "caption": job["caption"],
+            "lyrics": job["lyrics"],
+            "lang": job["lang"],
+            "bpm": job["bpm"],
+            "keyscale": f"{job['key']} {job['mode']}",
+            "duration": job["duration"],
+            "seed": job["seed"],
+            "negative_prompt": job["negative_prompt"],
+            "steps": args.steps,
+            "shift": shift,
+            "infer_method": infer_method,
+            "guidance_scale": float(args.guidance_scale),
+            "use_adg": not args.no_adg,
+            "cfg_interval_start": float(args.cfg_interval_start),
+            "cfg_interval_end": float(args.cfg_interval_end),
+            "dit_model": dit_req,
+            "lm_model": lm_req,
+            "no_thinking": bool(args.no_thinking),
+            "ref_strength": job["ref_strength"],
+        }
+        if job["ref_audio"]:
+            with open(job["ref_audio"], "rb") as f:
+                payload["reference_audio_b64"] = base64.b64encode(f.read()).decode("ascii")
+            payload["reference_audio_ext"] = Path(job["ref_audio"]).suffix.lstrip(".") or "mp3"
+
+        job_id = _api_request_json(f"{base}/jobs", "POST", payload, token, timeout=300)["job_id"]
+        print(f"Submitted job {job_id}; polling every 3s (timeout {args.api_timeout}s)...")
+        started = time.time()
+        status: dict = {}
+        try:
+            while True:
+                status = _api_request_json(f"{base}/jobs/{job_id}", token=token, timeout=60)
+                if status["status"] == "done":
+                    break
+                if status["status"] == "error":
+                    raise RuntimeError(f"Remote job failed: {status.get('error')}")
+                if time.time() - started > args.api_timeout:
+                    raise RuntimeError(f"Remote job {job_id} timed out after {args.api_timeout}s")
+                time.sleep(3)
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                raw_audio_path = os.path.join(tmp_dir, f"{job['name']}.wav")
+                _api_download_file(f"{base}/jobs/{job_id}/audio", raw_audio_path, token)
+                batch_results.append(
+                    _finalize_track(
+                        args=args,
+                        job=job,
+                        raw_audio_path=raw_audio_path,
+                        consensus=consensus,
+                        use_vocal_polish=use_vocal_polish,
+                        clean_vocal=clean_vocal,
+                        thinking_used=bool(status.get("thinking_used")),
+                        time_costs=status.get("time_costs") or {},
+                        meta_extra={
+                            "backend": "remote_api",
+                            "api_url": base,
+                            "remote_job_id": job_id,
+                            "quality": args.quality,
+                            "dit_model": status.get("dit_model"),
+                            "lm_model": status.get("lm_model"),
+                            "steps": args.steps,
+                            "shift": shift,
+                            "infer_method": infer_method,
+                            "remote_elapsed_sec": status.get("elapsed_sec"),
+                        },
+                    )
+                )
+        finally:
+            try:
+                _api_request_json(f"{base}/jobs/{job_id}", "DELETE", token=token, timeout=30)
+            except Exception:
+                pass
+
+    _write_batch_summary(args, jobs, batch_results)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Generate Balada Romantica x Bolero-Filin vocal tracks using local ACE-Step 1.5."
@@ -700,6 +967,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lm-backend", default="pt", choices=["pt", "vllm"], help="LM backend (default: pt)")
     parser.add_argument("--no-export-lyrics", action="store_true", help="Skip automatic .srt and .lrc export")
     parser.add_argument("--whisper-model", default="small", help="faster-whisper model for .srt/.lrc sync (default: small)")
+    parser.add_argument(
+        "--api-url",
+        default=os.environ.get("ACESTEP_API_URL"),
+        help="Remote ACE-Step API (Colab L4, e.g. https://xxx.trycloudflare.com). Skips local GPU generation.",
+    )
+    parser.add_argument("--api-token", default=os.environ.get("ACESTEP_API_TOKEN"), help="Bearer token for the remote API")
+    parser.add_argument("--api-timeout", type=int, default=1200, help="Max seconds to wait per remote job (default: 1200)")
     return parser
 
 
@@ -714,6 +988,10 @@ def main() -> None:
     profile = _load_profile(args.profile)
     consensus = profile.get("consensus", {})
     jobs = _build_jobs(args, consensus)
+
+    if args.api_url:
+        _run_remote_generation(args, jobs, consensus)
+        return
 
     acestep_dir = _extract_acestep_dir(sys.argv[1:])
     _ensure_acestep_runtime(acestep_dir)
@@ -900,124 +1178,37 @@ def main() -> None:
                     raise RuntimeError(result.error or result.status_message or "DiT generation failed")
 
             raw_audio_path = result.audios[0]["path"]
-            out_mp3 = os.path.join(job["out_dir"], f"{job['name']}_vocal.mp3")
             torch.cuda.empty_cache()
-
-            vocal_polish_used = False
-            rvc_applied_model = None
-            if use_vocal_polish:
-                rvc_for_job = (
-                    args.rvc_model
-                    if args.rvc_model and job["vocal_style"] not in {"duet_mf", "trio_male"}
-                    else None
-                )
-                vocal_polish_used = _polish_vocal_track(
-                    input_audio=raw_audio_path,
-                    output_mp3=out_mp3,
-                    demucs_model=args.demucs_model,
-                    keep_stems=args.keep_stems,
-                    rvc_model=rvc_for_job,
-                    rvc_index=args.rvc_index,
-                    rvc_pitch=args.rvc_pitch,
-                    rvc_index_rate=args.rvc_index_rate,
-                    rvc_cli=args.rvc_cli,
-                )
-                if vocal_polish_used:
-                    rvc_applied_model = rvc_for_job
-                else:
-                    print("Warning: Demucs vocal polish unavailable; falling back to single-pass FFmpeg mastering.", file=sys.stderr)
-            if not vocal_polish_used:
-                _convert_to_mp3_320(raw_audio_path, out_mp3, clean_vocal=clean_vocal)
-            if os.path.exists(raw_audio_path):
-                os.remove(raw_audio_path)
+            batch_entry = _finalize_track(
+                args=args,
+                job=job,
+                raw_audio_path=raw_audio_path,
+                consensus=consensus,
+                use_vocal_polish=use_vocal_polish,
+                clean_vocal=clean_vocal,
+                thinking_used=thinking_used,
+                time_costs=result.extra_outputs.get("time_costs", {}),
+                meta_extra={
+                    "backend": "local",
+                    "quality": args.quality,
+                    "dit_model": dit_model,
+                    "lm_model": active_lm_model,
+                    "steps": steps,
+                    "shift": effective_shift,
+                    "guidance_scale": float(args.guidance_scale) if not is_turbo else None,
+                    "cfg_interval_start": float(args.cfg_interval_start) if not is_turbo else None,
+                    "cfg_interval_end": float(args.cfg_interval_end) if not is_turbo else None,
+                    "use_adg": use_adg,
+                    "infer_method": infer_method,
+                    "latent_rescale": latent_rescale,
+                    "normalization_db": normalization_db,
+                },
+            )
 
         torch.cuda.empty_cache()
+        batch_results.append(batch_entry)
 
-        srt_path, lrc_path = None, None
-        if not args.no_export_lyrics:
-            try:
-                print(f"Exporting synced .srt / .lrc lyrics ({args.whisper_model})...")
-                srt_path, lrc_path = _export_synced_subtitles(
-                    acestep_dir=args.acestep_dir,
-                    audio_mp3=out_mp3,
-                    lyrics_text=job["lyrics"],
-                    out_dir=job["out_dir"],
-                    name=job["name"],
-                    lang=job["lang"],
-                    whisper_model=args.whisper_model,
-                )
-            except Exception as exc:
-                print(f"Warning: Failed to export synced subtitles ({exc})", file=sys.stderr)
-
-        meta_path = os.path.join(job["out_dir"], f"{job['name']}_vocal_meta.json")
-        meta = {
-            "name": job["name"],
-            "output_mp3": out_mp3,
-            "srt_path": srt_path,
-            "lrc_path": lrc_path,
-            "vocal_language": job["lang"],
-            "vocal_style": job["vocal_style"],
-            "bpm": job["bpm"],
-            "keyscale": keyscale,
-            "timesignature": "4/4",
-            "duration_requested_sec": job["duration"],
-            "duration_mode": job["duration_mode"],
-            "structure_preset": job["structure_preset"],
-            "seed": job["seed"],
-            "quality": args.quality,
-            "dit_model": dit_model,
-            "lm_model": active_lm_model,
-            "steps": steps,
-            "shift": effective_shift,
-            "guidance_scale": float(args.guidance_scale) if not is_turbo else None,
-            "cfg_interval_start": float(args.cfg_interval_start) if not is_turbo else None,
-            "cfg_interval_end": float(args.cfg_interval_end) if not is_turbo else None,
-            "use_adg": use_adg,
-            "infer_method": infer_method,
-            "latent_rescale": latent_rescale,
-            "normalization_db": normalization_db,
-            "clean_vocal": clean_vocal,
-            "vocal_polish_used": vocal_polish_used,
-            "rvc_model": rvc_applied_model,
-            "thinking_used": thinking_used,
-            "reference_audio": job["ref_audio"],
-            "caption": job["caption"],
-            "negative_prompt": job["negative_prompt"],
-            "lyrics": job["lyrics"],
-            "profile_consensus": consensus,
-            "time_costs": result.extra_outputs.get("time_costs", {}),
-        }
-        Path(meta_path).write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"Saved vocal MP3: {out_mp3}")
-        if srt_path:
-            print(f"Saved SRT      : {srt_path}")
-        if lrc_path:
-            print(f"Saved LRC      : {lrc_path}")
-        print(f"Saved metadata : {meta_path}")
-
-        batch_results.append(
-            {
-                "name": job["name"],
-                "vocal_style": job["vocal_style"],
-                "lang": job["lang"],
-                "seed": job["seed"],
-                "output_mp3": out_mp3,
-                "srt_path": srt_path,
-                "lrc_path": lrc_path,
-                "meta_path": meta_path,
-                "time_costs": meta["time_costs"],
-            }
-        )
-
-    if len(jobs) > 1:
-        summary_dir = os.path.abspath(args.out_dir) if args.out_dir else jobs[0]["out_dir"]
-        os.makedirs(summary_dir, exist_ok=True)
-        summary_path = os.path.join(summary_dir, "batch_summary.json")
-        Path(summary_path).write_text(
-            json.dumps({"total_tracks": len(batch_results), "tracks": batch_results}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        print(f"\nBatch complete! Summary saved to: {summary_path}")
+    _write_batch_summary(args, jobs, batch_results)
 
 
 if __name__ == "__main__":
